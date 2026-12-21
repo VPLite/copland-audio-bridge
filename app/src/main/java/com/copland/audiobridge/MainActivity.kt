@@ -25,11 +25,13 @@ class MainActivity : Activity() {
     }
 
     private lateinit var statusView: TextView
+    private lateinit var wallStatusView: TextView
     private lateinit var metersView: TextView
     private lateinit var toggleBtn: Button
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        ConfigStore.init(this)
         setContentView(buildUi())
         renderState(AudioBridgeService.currentState)
     }
@@ -96,6 +98,15 @@ class MainActivity : Activity() {
             typeface = Typeface.MONOSPACE
         }
         card.addView(statusView)
+
+        wallStatusView = TextView(this).apply {
+            text = "WALL: INIT"
+            setTextColor(muted)
+            textSize = 10.5f
+            typeface = Typeface.MONOSPACE
+            setPadding(0, dp(4), 0, 0)
+        }
+        card.addView(wallStatusView)
 
         metersView = TextView(this).apply {
             text = meterText(0f, 0f, 0f, 0f)
@@ -171,6 +182,14 @@ class MainActivity : Activity() {
 
     private fun renderState(state: BridgeState) {
         statusView.text = "STATUS: ${state.status}"
+        val vis = if (ConfigStore.wallVisible) "VIS" else "HID"
+        val mode = if (ConfigStore.wallUsingShader) "AGSL" else "TXT"
+        val err = ConfigStore.wallLastErr.ifEmpty { ConfigStore.wallShaderErr }
+        wallStatusView.text = if (err.isNotEmpty()) {
+            "WALL: $vis ${ConfigStore.wallWidth}x${ConfigStore.wallHeight} $mode · ERR: $err"
+        } else {
+            "WALL: $vis ${ConfigStore.wallWidth}x${ConfigStore.wallHeight} · $mode"
+        }
         metersView.text = meterText(state.level, state.bass, state.mid, state.high)
         toggleBtn.text = if (state.running) "STOP BRIDGE" else "START BRIDGE"
     }

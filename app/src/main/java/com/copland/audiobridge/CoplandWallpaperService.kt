@@ -1,7 +1,9 @@
 package com.copland.audiobridge
 
+import android.annotation.TargetApi
 import android.content.Intent
 import android.content.IntentFilter
+import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.BitmapShader
 import android.graphics.Canvas
@@ -18,27 +20,32 @@ import android.os.PowerManager
 import android.os.SystemClock
 import android.service.wallpaper.WallpaperService
 import android.view.SurfaceHolder
-import android.annotation.TargetApi
 import kotlin.math.abs
 import kotlin.math.cos
 import kotlin.math.exp
 import kotlin.math.floor
+import kotlin.math.hypot
 import kotlin.math.min
 import kotlin.math.pow
 import kotlin.math.roundToInt
 import kotlin.math.sin
 
 /**
- * Native Android Live Wallpaper rendering the EXACT Copland OS // Protocol 7 ASCII CRT shader,
- * driven directly by AudioBridgeService's real-time FFT/level snapshot (zero WebSocket overhead).
+ * Native Android Live Wallpaper rendering the Copland OS // Protocol 7 ASCII CRT shader,
+ * driven directly by AudioBridgeService AND live-configurable via ConfigStore (no APK rebuilds!).
  */
 class CoplandWallpaperService : WallpaperService() {
+
+    override fun onCreate() {
+        super.onCreate()
+        ConfigStore.init(this)
+    }
 
     override fun onCreateEngine(): Engine = CoplandEngine()
 
     companion object {
         // 16 ASCII glyphs (16x24 each, 256x24 total): ' ', '.', ':', '-', '=', '+', '*', '#', '%', '@', '|', '/', '\', '0', '1', '~'
-        private const val COPLAND_AGSL = """
+        private const val DEFAULT_AGSL = """
             uniform shader font;
             uniform float2 atlasSize;
             uniform float2 size;
@@ -59,6 +66,13 @@ class CoplandWallpaperService : WallpaperService() {
             uniform float batLevel;
             uniform float lowBat;
             uniform float charge;
+            uniform float osuAmt;
+            uniform float osuSnareAmt;
+            uniform float barLenMax;
+            uniform float waveAmpExtra;
+            uniform float gridDensity;
+            uniform float brightness;
+            uniform float rainAmt;
 
             float hash21(float2 p) {
               p = fract(p * float2(123.34, 456.21));
@@ -78,8 +92,7 @@ class CoplandWallpaperService : WallpaperService() {
               float aspect = size.x / size.y;
               float2 cFull = (uv - 0.5) * float2(aspect, 1.0);
 
-              // ASCII character cell grid (same proportion as wallpaper-copland.owl)
-              float cw = min(size.x, size.y) / 54.0;
+              float cw = min(size.x, size.y) / max(20.0, gridDensity);
               float2 cs = float2(cw, cw * 1.5);
               float2 cell = floor(p / cs);
               float2 lu = fract(p / cs);
@@ -87,7 +100,6 @@ class CoplandWallpaperService : WallpaperService() {
               float2 cuv = cc / size;
               float2 c = (cuv - 0.5) * float2(aspect, 1.0);
 
-              // Base CRT charcoal with subtle edge vignette + scanlines
               float vig = 1.0 - dot(cFull, cFull) * 0.45;
               float3 col = base.rgb * clamp(vig, 0.55, 1.0);
               float scan = 0.5 + 0.5 * sin(p.y * 2.1);
@@ -99,7 +111,7 @@ class CoplandWallpaperService : WallpaperService() {
 
               // 1. Subtle Wired binary/telemetry stream
               float colSeed = hash21(float2(cell.x, 7.0));
-              if (colSeed > 0.42) {
+              if (colSeed > 0.42 && rainAmt > 0.01) {
                 float rows = size.y / cs.y;
                 float head = fract((time + extra * 0.35) * (0.025 + 0.035 * colSeed) + colSeed * 7.0) * (rows + 28.0) - 14.0;
                 float dy = head - cell.y;
@@ -107,7 +119,7 @@ class CoplandWallpaperService : WallpaperService() {
                   float trail = exp(-dy * 0.28);
                   float bit = floor(hash21(cell + floor(time * 0.8 + colSeed * 5.0)) * 4.0);
                   glyphIdx = bit < 1.5 ? 1.0 : (bit < 2.5 ? 2.0 : (bit < 3.25 ? 13.0 : 14.0));
-                  intensity = (0.13 + 0.16 * energy) * trail;
+                  intensity = (0.14 + 0.16 * energy) * trail * rainAmt;
                 }
               }
 
@@ -117,18 +129,18 @@ class CoplandWallpaperService : WallpaperService() {
               float onH = step(gCell.y, 0.048);
               float onV = step(gCell.x, 0.048);
               if (onH > 0.5 && onV > 0.5) {
-                glyphIdx = 5.0; // '+'
-                intensity = max(intensity, 0.24 + 0.08 * energy);
+                glyphIdx = 5.0;
+                intensity = max(intensity, 0.26 + 0.08 * energy);
               } else if (onH > 0.5 && gCell.x < 0.20) {
-                glyphIdx = 3.0; // '-'
-                intensity = max(intensity, 0.14);
+                glyphIdx = 3.0;
+                intensity = max(intensity, 0.16);
               } else if (onV > 0.5 && gCell.y < 0.20) {
-                glyphIdx = 10.0; // '|'
-                intensity = max(intensity, 0.14);
+                glyphIdx = 10.0;
+                intensity = max(intensity, 0.16);
               }
 
               // 3. Protocol 7 concentric ASCII reticle with REAL osu!-style beat bounce & radial corona
-              float osuScale = 1.0 + 0.14 * kick + 0.04 * snare;
+              float osuScale = 1.0 + osuAmt * kick + osuSnareAmt * snare;
               float rRaw = length(c);
               float2 rc = c / osuScale;
               float r = length(rc);
@@ -147,18 +159,18 @@ class CoplandWallpaperService : WallpaperService() {
               float barPos = angFrac * barCount;
               float barId = floor(barPos);
               float barFrac = fract(barPos);
-              float sym = abs((barId / barCount) * 2.0 - 1.0); // 0 top -> 1 bottom (mirrored)
+              float sym = abs((barId / barCount) * 2.0 - 1.0);
               float bandVal = sym < 0.35
                 ? (kick * 0.95 + snare * 0.22)
                 : (sym < 0.72 ? (snare * 0.95 + kick * 0.22) : (hihat * 0.92 + snare * 0.28));
               float barMod = 0.68 + 0.32 * sin(t * 2.8 + barId * 1.7 + hash21(float2(barId, 3.0)) * 6.28);
-              float barLen = live * (0.01 + 0.105 * clamp(bandVal * barMod, 0.0, 1.25));
+              float barLen = live * (0.01 + barLenMax * clamp(bandVal * barMod, 0.0, 1.25));
               float inBarAng = step(abs(barFrac - 0.5), 0.22);
               float barMask = live * inBarAng * step(0.34, r) * step(r, 0.34 + barLen);
 
               // Real kick-triggered expanding ASCII shockwave ring
               float echoR = 0.34 + ringProg * 0.30;
-              float echoRing = ringAlpha * exp(-abs(rRaw - echoR) * 70.0) * 0.75;
+              float echoRing = ringAlpha * exp(-abs(rRaw - echoR) * 70.0) * 0.78;
 
               float pulse = 1.0 + 0.35 * charge * (0.65 + 0.35 * sin(time * 2.5))
                                 + 0.25 * lowBat * (0.5 + 0.5 * sin(time * 4.0))
@@ -172,31 +184,31 @@ class CoplandWallpaperService : WallpaperService() {
                   float aNorm = fract((ang + 3.14159) / 3.14159);
                   glyphIdx = (aNorm < 0.125 || aNorm > 0.875) ? 3.0 : (aNorm < 0.375 ? 11.0 : (aNorm < 0.625 ? 10.0 : 12.0));
                 } else if (reticle > 0.48) {
-                  glyphIdx = 7.0; // '#'
+                  glyphIdx = 7.0;
                 } else if (reticle > 0.32) {
-                  glyphIdx = 6.0; // '*'
+                  glyphIdx = 6.0;
                 } else if (reticle > 0.22) {
-                  glyphIdx = 4.0; // '='
+                  glyphIdx = 4.0;
                 } else {
-                  glyphIdx = 2.0; // ':'
+                  glyphIdx = 2.0;
                 }
-                intensity = max(intensity, clamp(reticle * 0.74, 0.0, 0.72));
+                intensity = max(intensity, clamp(reticle * 0.76, 0.0, 0.76));
               }
 
               // Center axis hairlines
               float cellW = cs.x / size.y;
               float cellH = cs.y / size.y;
               if (abs(rc.x) < cellW * 0.55 && abs(rc.y) < 0.34 && abs(rc.y) > 0.03) {
-                glyphIdx = 10.0; // '|'
-                intensity = max(intensity, 0.20 + 0.10 * kick);
+                glyphIdx = 10.0;
+                intensity = max(intensity, 0.22 + 0.10 * kick);
               }
               if (abs(rc.y) < cellH * 0.55 && abs(rc.x) < 0.34 && abs(rc.x) > 0.03) {
-                glyphIdx = 3.0; // '-'
-                intensity = max(intensity, 0.20 + 0.10 * snare);
+                glyphIdx = 3.0;
+                intensity = max(intensity, 0.22 + 0.10 * snare);
               }
               if (r < 0.016) {
-                glyphIdx = 9.0; // '@'
-                intensity = max(intensity, 0.45 + 0.35 * kick);
+                glyphIdx = 9.0;
+                intensity = max(intensity, 0.48 + 0.35 * kick);
               }
 
               // 4. The Wired signal waveforms (3 harmonic ASCII waves driven by REAL bass/mid/high)
@@ -204,7 +216,7 @@ class CoplandWallpaperService : WallpaperService() {
               for (int i = 0; i < 3; i++) {
                 float fi = float(i);
                 float b = i == 0 ? kick : (i == 1 ? snare : hihat);
-                float amp = (0.018 + 0.008 * fi) + live * (0.055 * b + 0.025 * energy);
+                float amp = (0.018 + 0.008 * fi) + live * (waveAmpExtra * b + 0.025 * energy);
                 float freq = 5.5 + fi * 3.1;
                 float speed = 0.45 + fi * 0.22;
                 float yWave = amp * sin(cuv.x * freq + t * speed + fi * 1.7)
@@ -215,7 +227,7 @@ class CoplandWallpaperService : WallpaperService() {
               }
               if (waveMax > 0.15) {
                 glyphIdx = waveMax > 0.50 ? 9.0 : (waveMax > 0.38 ? 8.0 : (waveMax > 0.26 ? 15.0 : 3.0));
-                intensity = max(intensity, clamp(waveMax * 0.78, 0.0, 0.85));
+                intensity = max(intensity, clamp(waveMax * 0.80, 0.0, 0.88));
               }
 
               // 5. Slow vertical sync-bar / interference sweep
@@ -229,20 +241,20 @@ class CoplandWallpaperService : WallpaperService() {
                 intensity = max(intensity, 0.28);
               }
 
-              // Tint ASCII glyphs subtly for charging / low-battery state
               float3 activeFg = fg.rgb;
               activeFg = mix(activeFg, chgCol.rgb, charge * 0.35);
               activeFg = mix(activeFg, warnCol.rgb, lowBat * 0.55);
 
               float g = sampleGlyph(glyphIdx, lu);
-              float3 glyphCol = mix(mid.rgb, activeFg, clamp(intensity * 1.4, 0.0, 1.0));
-              col = mix(col, glyphCol, g * clamp(intensity, 0.0, 0.88));
+              float scaledInt = clamp(intensity * brightness, 0.0, 0.96);
+              float3 glyphCol = mix(mid.rgb, activeFg, clamp(scaledInt * 1.4, 0.0, 1.0));
+              col = mix(col, glyphCol, g * scaledInt);
 
-              // Subtle CRT static grain
               float grain = (hash21(floor(p) + fract(time * 7.3) * 100.0) - 0.5) * 0.025;
               col += grain;
 
-              return half4(clamp(col, 0.0, 1.0), 1.0);
+              float3 outRgb = clamp(col, 0.0, 1.0);
+              return half4(half(outRgb.r), half(outRgb.g), half(outRgb.b), half(1.0));
             }
         """
     }
@@ -261,6 +273,7 @@ class CoplandWallpaperService : WallpaperService() {
             h: Float,
             time: Float,
             extra: Float,
+            cfg: WallpaperConfig,
             kick: Float,
             snare: Float,
             hihat: Float,
@@ -272,25 +285,41 @@ class CoplandWallpaperService : WallpaperService() {
             lowBat: Boolean,
             charge: Boolean
         ) {
-            shader.setFloatUniform("size", w, h)
-            shader.setFloatUniform("atlasSize", atlasW, atlasH)
-            shader.setFloatUniform("time", time)
-            shader.setFloatUniform("extra", extra)
-            shader.setFloatUniform("base", 13f / 255f, 15f / 255f, 16f / 255f, 1f)
-            shader.setFloatUniform("fg", 230f / 255f, 232f / 255f, 234f / 255f, 1f)
-            shader.setFloatUniform("mid", 138f / 255f, 146f / 255f, 154f / 255f, 1f)
-            shader.setFloatUniform("warnCol", 224f / 255f, 96f / 255f, 96f / 255f, 1f)
-            shader.setFloatUniform("chgCol", 116f / 255f, 200f / 255f, 140f / 255f, 1f)
-            shader.setFloatUniform("kick", kick)
-            shader.setFloatUniform("snare", snare)
-            shader.setFloatUniform("hihat", hihat)
-            shader.setFloatUniform("energy", energy)
-            shader.setFloatUniform("live", if (live) 1f else 0f)
-            shader.setFloatUniform("ringProg", ringProg)
-            shader.setFloatUniform("ringAlpha", ringAlpha)
-            shader.setFloatUniform("batLevel", batLevel)
-            shader.setFloatUniform("lowBat", if (lowBat) 1f else 0f)
-            shader.setFloatUniform("charge", if (charge) 1f else 0f)
+            val bg = cfg.bgColor
+            val fg = cfg.fgColor
+            val md = cfg.midColor
+            fun setSafe(name: String, v: Float) = runCatching { shader.setFloatUniform(name, v) }
+            fun setSafe2(name: String, a: Float, b: Float) = runCatching { shader.setFloatUniform(name, a, b) }
+            fun setSafeColor(name: String, col: Int) = runCatching {
+                shader.setFloatUniform(name, Color.red(col) / 255f, Color.green(col) / 255f, Color.blue(col) / 255f, 1f)
+            }
+
+            setSafe2("size", w, h)
+            setSafe2("atlasSize", atlasW, atlasH)
+            setSafe("time", time)
+            setSafe("extra", extra)
+            setSafeColor("base", bg)
+            setSafeColor("fg", fg)
+            setSafeColor("mid", md)
+            runCatching { shader.setFloatUniform("warnCol", 224f / 255f, 108f / 255f, 117f / 255f, 1f) }
+            runCatching { shader.setFloatUniform("chgCol", 152f / 255f, 195f / 255f, 121f / 255f, 1f) }
+            setSafe("kick", kick)
+            setSafe("snare", snare)
+            setSafe("hihat", hihat)
+            setSafe("energy", energy)
+            setSafe("live", if (live) 1f else 0f)
+            setSafe("ringProg", ringProg)
+            setSafe("ringAlpha", ringAlpha)
+            setSafe("batLevel", batLevel)
+            setSafe("lowBat", if (lowBat) 1f else 0f)
+            setSafe("charge", if (charge) 1f else 0f)
+            setSafe("osuAmt", cfg.osuScale)
+            setSafe("osuSnareAmt", cfg.osuSnareScale)
+            setSafe("barLenMax", cfg.barLength)
+            setSafe("waveAmpExtra", cfg.waveAmp)
+            setSafe("gridDensity", cfg.gridDensity)
+            setSafe("brightness", cfg.brightness)
+            setSafe("rainAmt", cfg.rainIntensity)
             paint.shader = shader
             c.drawRect(0f, 0f, w, h, paint)
         }
@@ -298,7 +327,6 @@ class CoplandWallpaperService : WallpaperService() {
 
     private inner class CoplandEngine : Engine() {
         private val handler = Handler(Looper.getMainLooper())
-        private val bgColor = Color.rgb(13, 15, 16)
 
         private val hudPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             typeface = Typeface.MONOSPACE
@@ -310,8 +338,9 @@ class CoplandWallpaperService : WallpaperService() {
         }
         private val rowSb = StringBuilder(64)
 
+        private var atlasBmp: Bitmap? = null
         private var shaderRenderer: AsciiShaderRenderer? = null
-        private var shaderInitTried = false
+        private var builtShaderVersion = -1
 
         private var visible = false
         private var width = 0
@@ -326,7 +355,6 @@ class CoplandWallpaperService : WallpaperService() {
         private var sHigh = 0f
         private var prevKick = 0f
 
-        // Real kick-triggered shockwave ring state
         private var ringProg = 0f
         private var ringActive = false
         private var lastRingTime = -10f
@@ -348,11 +376,14 @@ class CoplandWallpaperService : WallpaperService() {
             super.onSurfaceChanged(holder, format, w, h)
             width = w
             height = h
+            ConfigStore.wallWidth = w
+            ConfigStore.wallHeight = h
             if (visible) scheduleNext(0L)
         }
 
         override fun onVisibilityChanged(visible: Boolean) {
             this.visible = visible
+            ConfigStore.wallVisible = visible
             handler.removeCallbacks(drawRunnable)
             if (visible) {
                 lastFrameMs = SystemClock.uptimeMillis()
@@ -362,6 +393,7 @@ class CoplandWallpaperService : WallpaperService() {
 
         override fun onSurfaceDestroyed(holder: SurfaceHolder) {
             visible = false
+            ConfigStore.wallVisible = false
             handler.removeCallbacks(drawRunnable)
             super.onSurfaceDestroyed(holder)
         }
@@ -372,22 +404,42 @@ class CoplandWallpaperService : WallpaperService() {
         }
 
         private fun ensureShader(): AsciiShaderRenderer? {
-            if (shaderInitTried) return shaderRenderer
-            shaderInitTried = true
             if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return null
-            shaderRenderer = runCatching {
-                val opts = BitmapFactory.Options().apply { inScaled = false }
-                val bmp = BitmapFactory.decodeResource(resources, R.drawable.ascii_atlas, opts)
-                    ?: return@runCatching null
+            val targetVer = ConfigStore.shaderVersion
+            if (targetVer == builtShaderVersion) return shaderRenderer
+            builtShaderVersion = targetVer
+
+            val code = ConfigStore.customShader ?: DEFAULT_AGSL
+            val built = runCatching {
+                val bmp = atlasBmp ?: BitmapFactory.decodeResource(
+                    resources,
+                    R.drawable.ascii_atlas,
+                    BitmapFactory.Options().apply { inScaled = false }
+                )?.also { atlasBmp = it } ?: throw IllegalStateException("ascii_atlas missing")
                 val atlasShader = BitmapShader(bmp, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP)
-                val runtime = RuntimeShader(COPLAND_AGSL)
+                val runtime = RuntimeShader(code)
                 runtime.setInputShader("font", atlasShader)
+                ConfigStore.wallShaderErr = ""
                 AsciiShaderRenderer(runtime, bmp.width.toFloat(), bmp.height.toFloat())
-            }.getOrNull()
-            return shaderRenderer
+            }.getOrElse { ex ->
+                ConfigStore.wallShaderErr = ex.message?.take(120) ?: "shader compile failed"
+                // Fall back to default built-in shader if custom shader failed
+                if (code !== DEFAULT_AGSL) {
+                    runCatching {
+                        val bmp = atlasBmp ?: return@runCatching null
+                        val atlasShader = BitmapShader(bmp, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP)
+                        val runtime = RuntimeShader(DEFAULT_AGSL)
+                        runtime.setInputShader("font", atlasShader)
+                        AsciiShaderRenderer(runtime, bmp.width.toFloat(), bmp.height.toFloat())
+                    }.getOrNull()
+                } else null
+            }
+            shaderRenderer = built
+            return built
         }
 
         private fun drawFrame(): Long {
+            val cfg = ConfigStore.config
             if (width <= 0 || height <= 0) return 50L
             val nowMs = SystemClock.uptimeMillis()
             val dt = ((nowMs - lastFrameMs).coerceIn(1L, 100L)) / 1000f
@@ -408,31 +460,30 @@ class CoplandWallpaperService : WallpaperService() {
             val rawMid = if (live) AudioBridgeService.liveMid else 0f
             val rawHigh = if (live) AudioBridgeService.liveHigh else 0f
 
-            val atk = (dt * 34f).coerceIn(0f, 1f)
-            val rel = (dt * 9.5f).coerceIn(0f, 1f)
+            val atk = (dt * cfg.attack).coerceIn(0f, 1f)
+            val rel = (dt * cfg.release).coerceIn(0f, 1f)
             sLevel += (rawLvl - sLevel) * (if (rawLvl > sLevel) atk else rel)
             sBass += (rawBass - sBass) * (if (rawBass > sBass) atk else rel)
             sMid += (rawMid - sMid) * (if (rawMid > sMid) atk else rel)
             sHigh += (rawHigh - sHigh) * (if (rawHigh > sHigh) atk else rel)
 
-            val kick = (maxOf(0f, sBass - 0.025f) * 1.30f).pow(1.15f).coerceIn(0f, 1.25f)
-            val snare = (maxOf(0f, sMid - 0.004f) * 4.60f).pow(0.85f).coerceIn(0f, 1.30f)
-            val hihat = (maxOf(0f, sHigh - 0.002f) * 7.50f).pow(0.80f).coerceIn(0f, 1.30f)
+            val kick = (maxOf(0f, sBass - cfg.bassFloor) * cfg.bassGain).pow(cfg.bassPow).coerceIn(0f, 1.30f)
+            val snare = (maxOf(0f, sMid - cfg.midFloor) * cfg.midGain).pow(cfg.midPow).coerceIn(0f, 1.35f)
+            val hihat = (maxOf(0f, sHigh - cfg.highFloor) * cfg.highGain).pow(cfg.highPow).coerceIn(0f, 1.35f)
             val energy = (maxOf(0f, sLevel - 0.015f) * 1.15f + 0.28f * snare + 0.14f * hihat).coerceIn(0f, 1.35f)
 
             val timeScale = if (powerSaver) 0.15f else 1f
             simTime += dt * timeScale
             phaseExtra += (0.25f + energy * 2.2f) * dt * timeScale
 
-            // Real kick-triggered shockwave ring
-            if (live && kick > 0.42f && (kick - prevKick) > 0.055f && (simTime - lastRingTime) > 0.26f) {
+            if (live && kick > cfg.ringThreshold && (kick - prevKick) > cfg.ringDelta && (simTime - lastRingTime) > cfg.ringCooldown) {
                 ringProg = 0f
                 ringActive = true
                 lastRingTime = simTime
             }
             prevKick = kick
             val ringAlpha = if (ringActive) {
-                ringProg += dt * 1.55f
+                ringProg += dt * cfg.ringSpeed
                 if (ringProg >= 1f) {
                     ringActive = false
                     ringProg = 0f
@@ -454,52 +505,70 @@ class CoplandWallpaperService : WallpaperService() {
                         ensureShader()
                     } else null
 
+                    var usedShader = false
                     if (renderer != null) {
-                        renderer.draw(
-                            canvas,
-                            width.toFloat(),
-                            height.toFloat(),
-                            simTime,
-                            phaseExtra,
-                            kick,
-                            snare,
-                            hihat,
-                            energy,
-                            live,
-                            ringProg,
-                            ringAlpha,
-                            batPct / 100f,
-                            isLow || isHot,
-                            batCharging
-                        )
-                    } else {
-                        drawAsciiFallback(canvas, live, kick, snare, hihat, energy)
+                        val drawRes = runCatching {
+                            renderer.draw(
+                                canvas,
+                                width.toFloat(),
+                                height.toFloat(),
+                                simTime,
+                                phaseExtra,
+                                cfg,
+                                kick,
+                                snare,
+                                hihat,
+                                energy,
+                                live,
+                                ringProg,
+                                ringAlpha,
+                                batPct / 100f,
+                                isLow || isHot,
+                                batCharging
+                            )
+                        }
+                        if (drawRes.isSuccess) {
+                            usedShader = true
+                            ConfigStore.wallLastErr = ""
+                        } else {
+                            ConfigStore.wallLastErr = drawRes.exceptionOrNull()?.message?.take(120) ?: "shader draw failed"
+                        }
+                    }
+                    ConfigStore.wallUsingShader = usedShader
+                    if (!usedShader) {
+                        drawAsciiFallback(canvas, cfg, live, kick, snare, hihat, energy)
                     }
 
-                    drawHud(canvas, live, energy, isLow || isHot)
+                    if (cfg.showHud) {
+                        drawHud(canvas, cfg, live, energy, isLow || isHot)
+                    }
                 }
+            } catch (ex: Exception) {
+                ConfigStore.wallLastErr = ex.message?.take(120) ?: ex.javaClass.simpleName
             } finally {
                 if (canvas != null) {
                     runCatching { holder.unlockCanvasAndPost(canvas) }
                 }
             }
 
-            return when {
-                powerSaver -> 80L
-                live && energy > 0.03f -> 24L
-                else -> 50L
-            }
+            val fps = when {
+                powerSaver -> 12L
+                live && energy > 0.03f -> cfg.fpsActive
+                else -> cfg.fpsIdle
+            }.coerceIn(5L, 60L)
+            return 1000L / fps
         }
 
         private fun drawAsciiFallback(
             c: Canvas,
+            cfg: WallpaperConfig,
             live: Boolean,
             kick: Float,
             snare: Float,
             hihat: Float,
             energy: Float
         ) {
-            c.drawColor(bgColor)
+            c.drawColor(cfg.bgColor)
             val w = width.toFloat()
             val h = height.toFloat()
             val aspect = w / h
@@ -508,44 +577,51 @@ class CoplandWallpaperService : WallpaperService() {
             val ch = cw * 1.5f
             val rows = (h / ch).toInt()
             fallbackAsciiPaint.textSize = ch * 0.9f
-            val osuScale = 1f + 0.13f * kick + 0.04f * snare
+            val osuScale = 1f + cfg.osuScale * kick + cfg.osuSnareScale * snare
             val t = simTime + phaseExtra
 
             val ramps = " .:-=+*#%@"
+            val fg = cfg.fgColor
+            val rC = Color.red(fg)
+            val gC = Color.green(fg)
+            val bC = Color.blue(fg)
+            fallbackAsciiPaint.color = Color.argb((175 * cfg.brightness).toInt().coerceIn(40, 255), rC, gC, bC)
+
             for (ry in 0 until rows) {
                 rowSb.setLength(0)
                 val cyNorm = ((ry + 0.5f) / rows - 0.5f)
                 for (rx in 0 until cols) {
                     val cxNorm = ((rx + 0.5f) / cols - 0.5f) * aspect
-                    val r = kotlin.math.hypot(cxNorm, cyNorm) / osuScale
+                    val r = hypot(cxNorm, cyNorm) / osuScale
                     var v = 0f
                     if (abs(r - 0.21f) < 0.018f) v = maxOf(v, 0.55f + 0.35f * kick)
                     if (abs(r - 0.30f) < 0.018f) v = maxOf(v, 0.45f + 0.35f * snare)
-                    val wy = (0.025f + (if (live) 0.06f * (kick + snare) * 0.5f else 0.01f)) *
+                    val wy = (0.025f + (if (live) cfg.waveAmp * (kick + snare) * 0.5f else 0.01f)) *
                         sin((rx.toFloat() / cols) * 8f + t * 1.1f)
                     if (abs(cyNorm - wy) < 0.025f) v = maxOf(v, 0.5f + 0.4f * maxOf(energy, hihat))
                     val idx = (v.coerceIn(0f, 1f) * (ramps.length - 1)).toInt()
                     rowSb.append(ramps[idx])
                 }
-                fallbackAsciiPaint.color = Color.argb(175, 200, 205, 210)
                 c.drawText(rowSb.toString(), 0f, (ry + 1) * ch, fallbackAsciiPaint)
             }
         }
 
-        private fun drawHud(c: Canvas, live: Boolean, energy: Float, warn: Boolean) {
+        private fun drawHud(c: Canvas, cfg: WallpaperConfig, live: Boolean, energy: Float, warn: Boolean) {
             val w = width.toFloat()
             val h = height.toFloat()
             val minDim = min(w, h)
             val hudSize = (minDim / 36f).coerceIn(18f, 34f)
             hudPaint.textSize = hudSize
-            val hudY = h - h * 0.11f
+            val hudY = h - h * cfg.hudOffset
             val filledBat = ((batPct / 10f).roundToInt()).coerceIn(0, 10)
             val batBar = "|".repeat(filledBat) + ".".repeat(10 - filledBat)
             val pwrState = if (batCharging) "AC CHG" else if (warn) "LOW!" else "ON BAT"
+            val fg = cfg.fgColor
+            val md = cfg.midColor
             val col = when {
-                warn -> Color.argb(215, 224, 96, 96)
-                batCharging -> Color.argb(205, 116, 200, 140)
-                else -> Color.argb(180, 230, 232, 234)
+                warn -> Color.argb(215, 224, 108, 117)
+                batCharging -> Color.argb(205, 152, 195, 121)
+                else -> Color.argb(185, Color.red(fg), Color.green(fg), Color.blue(fg))
             }
             hudPaint.color = col
             c.drawText("BAT [$batBar] ${batPct}%  ${batTempC}C  $pwrState", w * 0.5f, hudY, hudPaint)
@@ -553,7 +629,7 @@ class CoplandWallpaperService : WallpaperService() {
             val lvlCells = ((energy.coerceIn(0f, 1f)) * 8f).roundToInt().coerceIn(0, 8)
             val lvlBar = "#".repeat(lvlCells) + ".".repeat(8 - lvlCells)
             val audTag = if (live) "LIVE" else "IDLE"
-            hudPaint.color = Color.argb(200, 138, 146, 154)
+            hudPaint.color = Color.argb(200, Color.red(md), Color.green(md), Color.blue(md))
             c.drawText("AUD [$audTag]  LVL [$lvlBar]", w * 0.5f, hudY + hudSize * 1.45f, hudPaint)
         }
 

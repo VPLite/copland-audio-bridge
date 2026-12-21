@@ -82,6 +82,7 @@ class AudioBridgeService : Service() {
 
     override fun onCreate() {
         super.onCreate()
+        ConfigStore.init(this)
         createNotificationChannel()
     }
 
