@@ -2,19 +2,23 @@ package com.copland.audiobridge
 
 import android.content.Intent
 import android.content.IntentFilter
+import android.graphics.BitmapFactory
+import android.graphics.BitmapShader
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
-import android.graphics.Path
-import android.graphics.RectF
+import android.graphics.RuntimeShader
+import android.graphics.Shader
 import android.graphics.Typeface
 import android.os.BatteryManager
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.PowerManager
 import android.os.SystemClock
 import android.service.wallpaper.WallpaperService
 import android.view.SurfaceHolder
+import android.annotation.TargetApi
 import kotlin.math.abs
 import kotlin.math.cos
 import kotlin.math.exp
@@ -25,52 +29,289 @@ import kotlin.math.roundToInt
 import kotlin.math.sin
 
 /**
- * Native Android Live Wallpaper driven DIRECTLY by AudioBridgeService's real-time FFT/level snapshot.
- * Zero WebSocket overhead, works on both home screen and lock screen.
+ * Native Android Live Wallpaper rendering the EXACT Copland OS // Protocol 7 ASCII CRT shader,
+ * driven directly by AudioBridgeService's real-time FFT/level snapshot (zero WebSocket overhead).
  */
 class CoplandWallpaperService : WallpaperService() {
 
     override fun onCreateEngine(): Engine = CoplandEngine()
 
+    companion object {
+        // 16 ASCII glyphs (16x24 each, 256x24 total): ' ', '.', ':', '-', '=', '+', '*', '#', '%', '@', '|', '/', '\', '0', '1', '~'
+        private const val COPLAND_AGSL = """
+            uniform shader font;
+            uniform float2 atlasSize;
+            uniform float2 size;
+            uniform float time;
+            uniform float4 base;
+            uniform float4 fg;
+            uniform float4 mid;
+            uniform float4 warnCol;
+            uniform float4 chgCol;
+            uniform float kick;
+            uniform float snare;
+            uniform float hihat;
+            uniform float energy;
+            uniform float live;
+            uniform float extra;
+            uniform float ringProg;
+            uniform float ringAlpha;
+            uniform float batLevel;
+            uniform float lowBat;
+            uniform float charge;
+
+            float hash21(float2 p) {
+              p = fract(p * float2(123.34, 456.21));
+              p += dot(p, p + 45.32);
+              return fract(p.x * p.y);
+            }
+
+            float sampleGlyph(float idx, float2 lu) {
+              float2 g = (lu - 0.5) * float2(1.06, 1.04) + 0.5;
+              if (g.x < 0.0 || g.x > 1.0 || g.y < 0.0 || g.y > 1.0) { return 0.0; }
+              float u = (clamp(floor(idx + 0.5), 0.0, 15.0) + g.x) / 16.0;
+              return font.eval(float2(u * atlasSize.x, g.y * atlasSize.y)).r;
+            }
+
+            half4 main(float2 p) {
+              float2 uv = p / size;
+              float aspect = size.x / size.y;
+              float2 cFull = (uv - 0.5) * float2(aspect, 1.0);
+
+              // ASCII character cell grid (same proportion as wallpaper-copland.owl)
+              float cw = min(size.x, size.y) / 54.0;
+              float2 cs = float2(cw, cw * 1.5);
+              float2 cell = floor(p / cs);
+              float2 lu = fract(p / cs);
+              float2 cc = (cell + 0.5) * cs;
+              float2 cuv = cc / size;
+              float2 c = (cuv - 0.5) * float2(aspect, 1.0);
+
+              // Base CRT charcoal with subtle edge vignette + scanlines
+              float vig = 1.0 - dot(cFull, cFull) * 0.45;
+              float3 col = base.rgb * clamp(vig, 0.55, 1.0);
+              float scan = 0.5 + 0.5 * sin(p.y * 2.1);
+              col *= 0.94 + 0.06 * scan;
+
+              float glyphIdx = 0.0;
+              float intensity = 0.0;
+              float t = time + extra;
+
+              // 1. Subtle Wired binary/telemetry stream
+              float colSeed = hash21(float2(cell.x, 7.0));
+              if (colSeed > 0.42) {
+                float rows = size.y / cs.y;
+                float head = fract((time + extra * 0.35) * (0.025 + 0.035 * colSeed) + colSeed * 7.0) * (rows + 28.0) - 14.0;
+                float dy = head - cell.y;
+                if (dy >= 0.0 && dy < 16.0) {
+                  float trail = exp(-dy * 0.28);
+                  float bit = floor(hash21(cell + floor(time * 0.8 + colSeed * 5.0)) * 4.0);
+                  glyphIdx = bit < 1.5 ? 1.0 : (bit < 2.5 ? 2.0 : (bit < 3.25 ? 13.0 : 14.0));
+                  intensity = (0.13 + 0.16 * energy) * trail;
+                }
+              }
+
+              // 2. Orthographic Navi coordinate grid + '+' crosshairs
+              float2 gridP = c * 9.0;
+              float2 gCell = abs(fract(gridP - 0.5) - 0.5);
+              float onH = step(gCell.y, 0.048);
+              float onV = step(gCell.x, 0.048);
+              if (onH > 0.5 && onV > 0.5) {
+                glyphIdx = 5.0; // '+'
+                intensity = max(intensity, 0.24 + 0.08 * energy);
+              } else if (onH > 0.5 && gCell.x < 0.20) {
+                glyphIdx = 3.0; // '-'
+                intensity = max(intensity, 0.14);
+              } else if (onV > 0.5 && gCell.y < 0.20) {
+                glyphIdx = 10.0; // '|'
+                intensity = max(intensity, 0.14);
+              }
+
+              // 3. Protocol 7 concentric ASCII reticle with REAL osu!-style beat bounce & radial corona
+              float osuScale = 1.0 + 0.14 * kick + 0.04 * snare;
+              float rRaw = length(c);
+              float2 rc = c / osuScale;
+              float r = length(rc);
+              float ang = atan(rc.y, rc.x);
+              float angFrac = fract((ang + 1.5707963) / 6.2831853);
+              float inBatArc = step(angFrac, batLevel);
+
+              float ring1 = exp(-abs(r - 0.21) * 110.0) * mix(0.28, 1.0, inBatArc);
+              float ring2 = exp(-abs(r - 0.28) * 95.0);
+              float seg = step(0.15, sin(ang * 12.0 + t * 0.18));
+              float ring3 = exp(-abs(r - 0.33) * 90.0) * seg;
+              float tickMask = step(0.88, cos(ang * 24.0 - t * 0.12)) * step(0.31, r) * step(r, 0.355);
+
+              // Radial osu!-style ASCII '#' bar corona driven by REAL bass / mid / high
+              float barCount = 32.0;
+              float barPos = angFrac * barCount;
+              float barId = floor(barPos);
+              float barFrac = fract(barPos);
+              float sym = abs((barId / barCount) * 2.0 - 1.0); // 0 top -> 1 bottom (mirrored)
+              float bandVal = sym < 0.35
+                ? (kick * 0.95 + snare * 0.22)
+                : (sym < 0.72 ? (snare * 0.95 + kick * 0.22) : (hihat * 0.92 + snare * 0.28));
+              float barMod = 0.68 + 0.32 * sin(t * 2.8 + barId * 1.7 + hash21(float2(barId, 3.0)) * 6.28);
+              float barLen = live * (0.01 + 0.105 * clamp(bandVal * barMod, 0.0, 1.25));
+              float inBarAng = step(abs(barFrac - 0.5), 0.22);
+              float barMask = live * inBarAng * step(0.34, r) * step(r, 0.34 + barLen);
+
+              // Real kick-triggered expanding ASCII shockwave ring
+              float echoR = 0.34 + ringProg * 0.30;
+              float echoRing = ringAlpha * exp(-abs(rRaw - echoR) * 70.0) * 0.75;
+
+              float pulse = 1.0 + 0.35 * charge * (0.65 + 0.35 * sin(time * 2.5))
+                                + 0.25 * lowBat * (0.5 + 0.5 * sin(time * 4.0))
+                                + 0.55 * kick + 0.20 * snare;
+              float reticle = (ring1 * 0.60 + ring2 * 0.38 + ring3 * 0.48 + tickMask * 0.52) * pulse
+                            + barMask * (0.76 + 0.24 * kick)
+                            + echoRing;
+
+              if (reticle > 0.16) {
+                if (tickMask > 0.5) {
+                  float aNorm = fract((ang + 3.14159) / 3.14159);
+                  glyphIdx = (aNorm < 0.125 || aNorm > 0.875) ? 3.0 : (aNorm < 0.375 ? 11.0 : (aNorm < 0.625 ? 10.0 : 12.0));
+                } else if (reticle > 0.48) {
+                  glyphIdx = 7.0; // '#'
+                } else if (reticle > 0.32) {
+                  glyphIdx = 6.0; // '*'
+                } else if (reticle > 0.22) {
+                  glyphIdx = 4.0; // '='
+                } else {
+                  glyphIdx = 2.0; // ':'
+                }
+                intensity = max(intensity, clamp(reticle * 0.74, 0.0, 0.72));
+              }
+
+              // Center axis hairlines
+              float cellW = cs.x / size.y;
+              float cellH = cs.y / size.y;
+              if (abs(rc.x) < cellW * 0.55 && abs(rc.y) < 0.34 && abs(rc.y) > 0.03) {
+                glyphIdx = 10.0; // '|'
+                intensity = max(intensity, 0.20 + 0.10 * kick);
+              }
+              if (abs(rc.y) < cellH * 0.55 && abs(rc.x) < 0.34 && abs(rc.x) > 0.03) {
+                glyphIdx = 3.0; // '-'
+                intensity = max(intensity, 0.20 + 0.10 * snare);
+              }
+              if (r < 0.016) {
+                glyphIdx = 9.0; // '@'
+                intensity = max(intensity, 0.45 + 0.35 * kick);
+              }
+
+              // 4. The Wired signal waveforms (3 harmonic ASCII waves driven by REAL bass/mid/high)
+              float waveMax = 0.0;
+              for (int i = 0; i < 3; i++) {
+                float fi = float(i);
+                float b = i == 0 ? kick : (i == 1 ? snare : hihat);
+                float amp = (0.018 + 0.008 * fi) + live * (0.055 * b + 0.025 * energy);
+                float freq = 5.5 + fi * 3.1;
+                float speed = 0.45 + fi * 0.22;
+                float yWave = amp * sin(cuv.x * freq + t * speed + fi * 1.7)
+                            + (amp * 0.45) * cos(cuv.x * (freq * 2.3) - t * (speed * 1.4));
+                float d = abs(c.y - yWave);
+                float w = exp(-d * (68.0 - 16.0 * b * live)) * (0.62 - fi * 0.12) * (live > 0.5 ? (0.45 + 0.72 * max(b, energy * 0.6)) : 0.75);
+                waveMax = max(waveMax, w);
+              }
+              if (waveMax > 0.15) {
+                glyphIdx = waveMax > 0.50 ? 9.0 : (waveMax > 0.38 ? 8.0 : (waveMax > 0.26 ? 15.0 : 3.0));
+                intensity = max(intensity, clamp(waveMax * 0.78, 0.0, 0.85));
+              }
+
+              // 5. Slow vertical sync-bar / interference sweep
+              float sweepY = fract(time * 0.055);
+              float sweepDist = abs(cuv.y - sweepY);
+              float sweep = exp(-sweepDist * 45.0) * 0.05;
+              float sweepLine = exp(-sweepDist * 380.0) * 0.08;
+              col = mix(col, fg.rgb, sweep + sweepLine);
+              if (sweepDist < 0.012 && hash21(cell + floor(time * 6.0)) > 0.65) {
+                glyphIdx = hash21(cell * 1.7 + floor(time * 8.0)) > 0.5 ? 11.0 : 12.0;
+                intensity = max(intensity, 0.28);
+              }
+
+              // Tint ASCII glyphs subtly for charging / low-battery state
+              float3 activeFg = fg.rgb;
+              activeFg = mix(activeFg, chgCol.rgb, charge * 0.35);
+              activeFg = mix(activeFg, warnCol.rgb, lowBat * 0.55);
+
+              float g = sampleGlyph(glyphIdx, lu);
+              float3 glyphCol = mix(mid.rgb, activeFg, clamp(intensity * 1.4, 0.0, 1.0));
+              col = mix(col, glyphCol, g * clamp(intensity, 0.0, 0.88));
+
+              // Subtle CRT static grain
+              float grain = (hash21(floor(p) + fract(time * 7.3) * 100.0) - 0.5) * 0.025;
+              col += grain;
+
+              return half4(clamp(col, 0.0, 1.0), 1.0);
+            }
+        """
+    }
+
+    @TargetApi(Build.VERSION_CODES.TIRAMISU)
+    private class AsciiShaderRenderer(
+        private val shader: RuntimeShader,
+        private val atlasW: Float,
+        private val atlasH: Float
+    ) {
+        private val paint = Paint()
+
+        fun draw(
+            c: Canvas,
+            w: Float,
+            h: Float,
+            time: Float,
+            extra: Float,
+            kick: Float,
+            snare: Float,
+            hihat: Float,
+            energy: Float,
+            live: Boolean,
+            ringProg: Float,
+            ringAlpha: Float,
+            batLevel: Float,
+            lowBat: Boolean,
+            charge: Boolean
+        ) {
+            shader.setFloatUniform("size", w, h)
+            shader.setFloatUniform("atlasSize", atlasW, atlasH)
+            shader.setFloatUniform("time", time)
+            shader.setFloatUniform("extra", extra)
+            shader.setFloatUniform("base", 13f / 255f, 15f / 255f, 16f / 255f, 1f)
+            shader.setFloatUniform("fg", 230f / 255f, 232f / 255f, 234f / 255f, 1f)
+            shader.setFloatUniform("mid", 138f / 255f, 146f / 255f, 154f / 255f, 1f)
+            shader.setFloatUniform("warnCol", 224f / 255f, 96f / 255f, 96f / 255f, 1f)
+            shader.setFloatUniform("chgCol", 116f / 255f, 200f / 255f, 140f / 255f, 1f)
+            shader.setFloatUniform("kick", kick)
+            shader.setFloatUniform("snare", snare)
+            shader.setFloatUniform("hihat", hihat)
+            shader.setFloatUniform("energy", energy)
+            shader.setFloatUniform("live", if (live) 1f else 0f)
+            shader.setFloatUniform("ringProg", ringProg)
+            shader.setFloatUniform("ringAlpha", ringAlpha)
+            shader.setFloatUniform("batLevel", batLevel)
+            shader.setFloatUniform("lowBat", if (lowBat) 1f else 0f)
+            shader.setFloatUniform("charge", if (charge) 1f else 0f)
+            paint.shader = shader
+            c.drawRect(0f, 0f, w, h, paint)
+        }
+    }
+
     private inner class CoplandEngine : Engine() {
         private val handler = Handler(Looper.getMainLooper())
         private val bgColor = Color.rgb(13, 15, 16)
-        private val fgRgb = intArrayOf(230, 232, 234)
-        private val mutedRgb = intArrayOf(138, 146, 154)
-        private val warnRgb = intArrayOf(224, 96, 96)
-        private val chgRgb = intArrayOf(116, 200, 140)
 
-        private val gridPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            style = Paint.Style.STROKE
-            strokeWidth = 1.5f
-        }
-        private val linePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            style = Paint.Style.STROKE
-            strokeCap = Paint.Cap.ROUND
-        }
-        private val wavePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            style = Paint.Style.STROKE
-            strokeCap = Paint.Cap.ROUND
-            strokeJoin = Paint.Join.ROUND
-        }
-        private val glyphPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            typeface = Typeface.MONOSPACE
-            textAlign = Paint.Align.CENTER
-        }
         private val hudPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             typeface = Typeface.MONOSPACE
             textAlign = Paint.Align.CENTER
         }
-        private val scanPaint = Paint().apply {
-            color = Color.argb(14, 0, 0, 0)
-            strokeWidth = 1f
+        private val fallbackAsciiPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            typeface = Typeface.MONOSPACE
+            textAlign = Paint.Align.LEFT
         }
-        private val sweepPaint = Paint().apply {
-            color = Color.argb(26, 230, 232, 234)
-        }
+        private val rowSb = StringBuilder(64)
 
-        private val arcRect = RectF()
-        private val wavePath = Path()
+        private var shaderRenderer: AsciiShaderRenderer? = null
+        private var shaderInitTried = false
 
         private var visible = false
         private var width = 0
@@ -79,22 +320,17 @@ class CoplandWallpaperService : WallpaperService() {
         private var simTime = 0f
         private var phaseExtra = 0f
 
-        // Smoothed audio bands (balanced against AudioAnalyzer RMS dilution)
         private var sLevel = 0f
         private var sBass = 0f
         private var sMid = 0f
         private var sHigh = 0f
         private var prevKick = 0f
 
-        // Up to 4 real-beat-triggered expanding shockwave rings (0..1 progress)
-        private val echoRings = FloatArray(4) { -1f }
+        // Real kick-triggered shockwave ring state
+        private var ringProg = 0f
+        private var ringActive = false
         private var lastRingTime = -10f
 
-        // Per-bar osu! radial corona smoothed heights (32 symmetrical bars)
-        private val barCount = 32
-        private val barLevels = FloatArray(barCount)
-
-        // Cached battery & power saver state
         private var lastBatReadMs = 0L
         private var batPct = 100
         private var batCharging = false
@@ -135,6 +371,22 @@ class CoplandWallpaperService : WallpaperService() {
             if (visible) handler.postDelayed(drawRunnable, delayMs)
         }
 
+        private fun ensureShader(): AsciiShaderRenderer? {
+            if (shaderInitTried) return shaderRenderer
+            shaderInitTried = true
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return null
+            shaderRenderer = runCatching {
+                val opts = BitmapFactory.Options().apply { inScaled = false }
+                val bmp = BitmapFactory.decodeResource(resources, R.drawable.ascii_atlas, opts)
+                    ?: return@runCatching null
+                val atlasShader = BitmapShader(bmp, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP)
+                val runtime = RuntimeShader(COPLAND_AGSL)
+                runtime.setInputShader("font", atlasShader)
+                AsciiShaderRenderer(runtime, bmp.width.toFloat(), bmp.height.toFloat())
+            }.getOrNull()
+            return shaderRenderer
+        }
+
         private fun drawFrame(): Long {
             if (width <= 0 || height <= 0) return 50L
             val nowMs = SystemClock.uptimeMillis()
@@ -163,55 +415,68 @@ class CoplandWallpaperService : WallpaperService() {
             sMid += (rawMid - sMid) * (if (rawMid > sMid) atk else rel)
             sHigh += (rawHigh - sHigh) * (if (rawHigh > sHigh) atk else rel)
 
-            // Same RMS-compensation gains tuned in 05-copland-clock.owl
             val kick = (maxOf(0f, sBass - 0.025f) * 1.30f).pow(1.15f).coerceIn(0f, 1.25f)
             val snare = (maxOf(0f, sMid - 0.004f) * 4.60f).pow(0.85f).coerceIn(0f, 1.30f)
             val hihat = (maxOf(0f, sHigh - 0.002f) * 7.50f).pow(0.80f).coerceIn(0f, 1.30f)
             val energy = (maxOf(0f, sLevel - 0.015f) * 1.15f + 0.28f * snare + 0.14f * hihat).coerceIn(0f, 1.35f)
 
-            val timeScale = if (powerSaver) 0.2f else 1f
+            val timeScale = if (powerSaver) 0.15f else 1f
             simTime += dt * timeScale
-            phaseExtra += (0.35f + energy * 2.4f) * dt * timeScale
+            phaseExtra += (0.25f + energy * 2.2f) * dt * timeScale
 
-            // Spawn a real shockwave ring on actual kick peaks
-            if (live && kick > 0.42f && (kick - prevKick) > 0.06f && (simTime - lastRingTime) > 0.28f) {
-                for (i in echoRings.indices) {
-                    if (echoRings[i] < 0f) {
-                        echoRings[i] = 0f
-                        lastRingTime = simTime
-                        break
-                    }
-                }
+            // Real kick-triggered shockwave ring
+            if (live && kick > 0.42f && (kick - prevKick) > 0.055f && (simTime - lastRingTime) > 0.26f) {
+                ringProg = 0f
+                ringActive = true
+                lastRingTime = simTime
             }
             prevKick = kick
-
-            for (i in echoRings.indices) {
-                if (echoRings[i] >= 0f) {
-                    echoRings[i] += dt * 1.35f
-                    if (echoRings[i] > 1f) echoRings[i] = -1f
+            val ringAlpha = if (ringActive) {
+                ringProg += dt * 1.55f
+                if (ringProg >= 1f) {
+                    ringActive = false
+                    ringProg = 0f
+                    0f
+                } else {
+                    (1f - ringProg) * (1f - ringProg)
                 }
-            }
+            } else 0f
 
-            // Update 32 symmetrical radial corona bars (bass top/bottom, mid sides, high accents)
-            for (i in 0 until barCount) {
-                val u = abs(((i.toFloat() / barCount) * 2f) - 1f) // 0..1 mirrored
-                val jitter = 0.72f + 0.28f * sin(simTime * (3.0f + (i % 5) * 0.9f) + i * 1.3f)
-                val target = when {
-                    u < 0.35f -> kick * 0.95f + snare * 0.20f
-                    u < 0.72f -> snare * 0.95f + kick * 0.22f
-                    else -> hihat * 0.90f + snare * 0.28f
-                } * jitter
-                val clamped = if (live) target.coerceIn(0f, 1.25f) else (0.04f + 0.03f * sin(simTime * 1.2f + i * 0.4f))
-                val k = if (clamped > barLevels[i]) atk else rel
-                barLevels[i] += (clamped - barLevels[i]) * k
-            }
+            val isLow = batPct <= 20 && !batCharging
+            val isHot = batTempC >= 42
 
             val holder = surfaceHolder
             var canvas: Canvas? = null
             try {
                 canvas = runCatching { holder.lockHardwareCanvas() }.getOrElse { holder.lockCanvas() }
                 if (canvas != null) {
-                    render(canvas, live, kick, snare, hihat, energy)
+                    val renderer = if (canvas.isHardwareAccelerated && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                        ensureShader()
+                    } else null
+
+                    if (renderer != null) {
+                        renderer.draw(
+                            canvas,
+                            width.toFloat(),
+                            height.toFloat(),
+                            simTime,
+                            phaseExtra,
+                            kick,
+                            snare,
+                            hihat,
+                            energy,
+                            live,
+                            ringProg,
+                            ringAlpha,
+                            batPct / 100f,
+                            isLow || isHot,
+                            batCharging
+                        )
+                    } else {
+                        drawAsciiFallback(canvas, live, kick, snare, hihat, energy)
+                    }
+
+                    drawHud(canvas, live, energy, isLow || isHot)
                 }
             } finally {
                 if (canvas != null) {
@@ -221,12 +486,12 @@ class CoplandWallpaperService : WallpaperService() {
 
             return when {
                 powerSaver -> 80L
-                live && energy > 0.03f -> 24L // ~41 fps while music is playing
-                else -> 50L // ~20 fps idle
+                live && energy > 0.03f -> 24L
+                else -> 50L
             }
         }
 
-        private fun render(
+        private fun drawAsciiFallback(
             c: Canvas,
             live: Boolean,
             kick: Float,
@@ -234,196 +499,62 @@ class CoplandWallpaperService : WallpaperService() {
             hihat: Float,
             energy: Float
         ) {
+            c.drawColor(bgColor)
             val w = width.toFloat()
             val h = height.toFloat()
-            val cx = w * 0.5f
-            val cy = h * 0.5f
-            val minDim = min(w, h)
-
-            val isLow = batPct <= 20 && !batCharging
-            val isHot = batTempC >= 42
-            val activeRgb = when {
-                isLow || isHot -> warnRgb
-                batCharging -> chgRgb
-                else -> fgRgb
-            }
-
-            // 1. Background
-            c.drawColor(bgColor)
-
-            // 2. Subtle orthographic Navi grid + '+' crosshairs
-            val gridStep = minDim / 6.5f
-            gridPaint.color = rgb(mutedRgb, 0.14f)
-            var gx = (cx % gridStep)
-            while (gx < w) {
-                c.drawLine(gx, 0f, gx, h, gridPaint)
-                gx += gridStep
-            }
-            var gy = (cy % gridStep)
-            while (gy < h) {
-                c.drawLine(0f, gy, w, gy, gridPaint)
-                gy += gridStep
-            }
-
-            // Subtle sparse Wired binary telemetry rain (only ~14 columns, very cheap & authentic)
-            val charSize = (minDim / 38f).coerceIn(18f, 36f)
-            glyphPaint.textSize = charSize
-            val cols = 14
-            val colGap = w / cols
-            val rows = (h / (charSize * 1.45f)).toInt()
-            for (ci in 0 until cols) {
-                val seed = hash(ci * 13.7f + 7f)
-                if (seed < 0.35f) continue
-                val x = (ci + 0.5f) * colGap
-                val head = (((simTime + phaseExtra * 0.25f) * (0.045f + seed * 0.055f) + seed * 7f) % 1f) * (rows + 14) - 7
-                for (step in 0..8) {
-                    val ry = floor(head - step).toInt()
-                    if (ry < 0 || ry > rows) continue
-                    val trail = exp(-step * 0.32f)
-                    val a = (0.08f + 0.14f * energy) * trail
-                    glyphPaint.color = rgb(activeRgb, a)
-                    val ch = when ((hash(ci * 3.1f + ry * 7.3f + floor(simTime * 1.5f)) * 4f).toInt()) {
-                        0 -> "."
-                        1 -> ":"
-                        2 -> "0"
-                        else -> "1"
-                    }
-                    c.drawText(ch, x, ry * charSize * 1.45f, glyphPaint)
-                }
-            }
-
-            // 3. Protocol 7 concentric reticle with REAL osu!-style beat bounce
+            val aspect = w / h
+            val cols = 42
+            val cw = w / cols
+            val ch = cw * 1.5f
+            val rows = (h / ch).toInt()
+            fallbackAsciiPaint.textSize = ch * 0.9f
             val osuScale = 1f + 0.13f * kick + 0.04f * snare
-            val baseR = minDim * 0.31f
-            val rInner = baseR * 0.62f * osuScale
-            val rMid = baseR * 0.84f * osuScale
-            val rOuter = baseR * osuScale
+            val t = simTime + phaseExtra
 
-            // Expanding real-kick shockwave rings
-            for (p in echoRings) {
-                if (p < 0f) continue
-                val er = baseR + p * minDim * 0.26f
-                val alpha = (1f - p) * (1f - p) * 0.55f
-                linePaint.color = rgb(activeRgb, alpha)
-                linePaint.strokeWidth = 2.5f + (1f - p) * 4f
-                c.drawCircle(cx, cy, er, linePaint)
-            }
-
-            // Inner battery gauge arc (clockwise from 12 o'clock)
-            arcRect.set(cx - rInner, cy - rInner, cx + rInner, cy + rInner)
-            linePaint.strokeWidth = 2.4f + 1.8f * kick
-            linePaint.color = rgb(mutedRgb, 0.22f)
-            c.drawCircle(cx, cy, rInner, linePaint)
-            linePaint.color = rgb(activeRgb, (0.45f + 0.35f * kick).coerceIn(0f, 0.92f))
-            c.drawArc(arcRect, -90f, (batPct / 100f) * 360f, false, linePaint)
-
-            // Middle ring
-            linePaint.strokeWidth = 1.8f + 1.4f * snare
-            linePaint.color = rgb(mutedRgb, 0.32f + 0.28f * snare)
-            c.drawCircle(cx, cy, rMid, linePaint)
-
-            // Outer segmented rotating ring
-            val rotDeg = (simTime * 10f + phaseExtra * 14f) % 360f
-            arcRect.set(cx - rOuter, cy - rOuter, cx + rOuter, cy + rOuter)
-            linePaint.strokeWidth = 2.6f + 2.2f * kick
-            linePaint.color = rgb(activeRgb, 0.36f + 0.36f * kick + 0.14f * hihat)
-            for (s in 0 until 8) {
-                c.drawArc(arcRect, rotDeg + s * 45f + 4f, 28f, false, linePaint)
-            }
-
-            // 32 radial osu!-style equalizer rays jumping from the outer rim on real audio
-            linePaint.strokeWidth = (minDim / 180f).coerceIn(3f, 8f)
-            for (i in 0 until barCount) {
-                val lvl = barLevels[i]
-                if (lvl < 0.02f) continue
-                val angle = (i.toFloat() / barCount) * 2.0 * Math.PI - Math.PI / 2.0 + Math.toRadians(rotDeg * 0.25)
-                val cosA = cos(angle).toFloat()
-                val sinA = sin(angle).toFloat()
-                val len = minDim * (0.014f + 0.115f * lvl)
-                val x0 = cx + cosA * (rOuter + 6f)
-                val y0 = cy + sinA * (rOuter + 6f)
-                val x1 = cx + cosA * (rOuter + 6f + len)
-                val y1 = cy + sinA * (rOuter + 6f + len)
-                linePaint.color = rgb(activeRgb, (0.28f + 0.58f * lvl).coerceIn(0f, 0.90f))
-                c.drawLine(x0, y0, x1, y1, linePaint)
-            }
-
-            // Center crosshairs
-            val cross = rOuter * 0.96f
-            gridPaint.color = rgb(mutedRgb, 0.24f + 0.18f * energy)
-            c.drawLine(cx - cross, cy, cx - rInner * 0.28f, cy, gridPaint)
-            c.drawLine(cx + rInner * 0.28f, cy, cx + cross, cy, gridPaint)
-            c.drawLine(cx, cy - cross, cx, cy - rInner * 0.28f, gridPaint)
-            c.drawLine(cx, cy + rInner * 0.28f, cx, cy + cross, gridPaint)
-
-            // Center Copland '@' core glyph bouncing on beat
-            glyphPaint.textSize = charSize * (1.25f + 0.25f * kick)
-            glyphPaint.color = rgb(activeRgb, 0.55f + 0.40f * kick)
-            c.drawText("@", cx, cy + charSize * 0.38f, glyphPaint)
-
-            // 4. 3 smooth harmonic Wired waves across the center driven by REAL bands
-            val pts = 72
-            for (wi in 0 until 3) {
-                val band = when (wi) {
-                    0 -> kick
-                    1 -> snare
-                    else -> hihat
+            val ramps = " .:-=+*#%@"
+            for (ry in 0 until rows) {
+                rowSb.setLength(0)
+                val cyNorm = ((ry + 0.5f) / rows - 0.5f)
+                for (rx in 0 until cols) {
+                    val cxNorm = ((rx + 0.5f) / cols - 0.5f) * aspect
+                    val r = kotlin.math.hypot(cxNorm, cyNorm) / osuScale
+                    var v = 0f
+                    if (abs(r - 0.21f) < 0.018f) v = maxOf(v, 0.55f + 0.35f * kick)
+                    if (abs(r - 0.30f) < 0.018f) v = maxOf(v, 0.45f + 0.35f * snare)
+                    val wy = (0.025f + (if (live) 0.06f * (kick + snare) * 0.5f else 0.01f)) *
+                        sin((rx.toFloat() / cols) * 8f + t * 1.1f)
+                    if (abs(cyNorm - wy) < 0.025f) v = maxOf(v, 0.5f + 0.4f * maxOf(energy, hihat))
+                    val idx = (v.coerceIn(0f, 1f) * (ramps.length - 1)).toInt()
+                    rowSb.append(ramps[idx])
                 }
-                val ampBase = minDim * (0.018f + wi * 0.008f)
-                val amp = ampBase + minDim * (if (live) (0.095f * band + 0.045f * energy) else 0.012f)
-                val freq = 3.2f + wi * 2.1f
-                val spd = 0.7f + wi * 0.45f
-                wavePath.reset()
-                for (i in 0..pts) {
-                    val u = i.toFloat() / pts
-                    val env = 0.15f + 0.85f * sin(u * Math.PI).toFloat()
-                    val y = cy + env * amp * (
-                        sin(u * freq * 3.14159f + phaseExtra * spd + wi * 1.7f)
-                            + 0.42f * cos(u * freq * 6.9f - phaseExtra * spd * 1.3f)
-                    )
-                    val x = u * w
-                    if (i == 0) wavePath.moveTo(x, y) else wavePath.lineTo(x, y)
-                }
-                wavePaint.strokeWidth = when (wi) {
-                    0 -> 2.8f + 1.8f * kick
-                    1 -> 2.0f + 1.4f * snare
-                    else -> 1.4f + 1.0f * hihat
-                }
-                val alpha = when (wi) {
-                    0 -> (0.26f + 0.58f * kick).coerceIn(0f, 0.88f)
-                    1 -> (0.20f + 0.54f * snare).coerceIn(0f, 0.82f)
-                    else -> (0.14f + 0.48f * hihat).coerceIn(0f, 0.76f)
-                }
-                wavePaint.color = rgb(activeRgb, alpha)
-                c.drawPath(wavePath, wavePaint)
+                fallbackAsciiPaint.color = Color.argb(175, 200, 205, 210)
+                c.drawText(rowSb.toString(), 0f, (ry + 1) * ch, fallbackAsciiPaint)
             }
+        }
 
-            // 5. Horizontal CRT sync sweep bar
-            val sweepY = ((simTime * 0.065f) % 1f) * h
-            c.drawRect(0f, sweepY - 12f, w, sweepY + 12f, sweepPaint)
-
-            // 6. Lightweight CRT scanlines (every 6 px for clean look + zero overdraw cost)
-            var sy = 0f
-            while (sy < h) {
-                c.drawLine(0f, sy, w, sy, scanPaint)
-                sy += 6f
-            }
-
-            // 7. Compact Copland OS telemetry HUD above navigation bar
+        private fun drawHud(c: Canvas, live: Boolean, energy: Float, warn: Boolean) {
+            val w = width.toFloat()
+            val h = height.toFloat()
+            val minDim = min(w, h)
             val hudSize = (minDim / 36f).coerceIn(18f, 34f)
             hudPaint.textSize = hudSize
             val hudY = h - h * 0.11f
             val filledBat = ((batPct / 10f).roundToInt()).coerceIn(0, 10)
             val batBar = "|".repeat(filledBat) + ".".repeat(10 - filledBat)
-            val pwrState = if (batCharging) "AC CHG" else if (isLow) "LOW!" else "ON BAT"
-            hudPaint.color = rgb(activeRgb, 0.72f)
-            c.drawText("BAT [$batBar] ${batPct}%  ${batTempC}C  $pwrState", cx, hudY, hudPaint)
+            val pwrState = if (batCharging) "AC CHG" else if (warn) "LOW!" else "ON BAT"
+            val col = when {
+                warn -> Color.argb(215, 224, 96, 96)
+                batCharging -> Color.argb(205, 116, 200, 140)
+                else -> Color.argb(180, 230, 232, 234)
+            }
+            hudPaint.color = col
+            c.drawText("BAT [$batBar] ${batPct}%  ${batTempC}C  $pwrState", w * 0.5f, hudY, hudPaint)
 
             val lvlCells = ((energy.coerceIn(0f, 1f)) * 8f).roundToInt().coerceIn(0, 8)
             val lvlBar = "#".repeat(lvlCells) + ".".repeat(8 - lvlCells)
             val audTag = if (live) "LIVE" else "IDLE"
-            hudPaint.color = rgb(mutedRgb, 0.78f)
-            c.drawText("AUD [$audTag]  LVL [$lvlBar]", cx, hudY + hudSize * 1.45f, hudPaint)
+            hudPaint.color = Color.argb(200, 138, 146, 154)
+            c.drawText("AUD [$audTag]  LVL [$lvlBar]", w * 0.5f, hudY + hudSize * 1.45f, hudPaint)
         }
 
         private fun readBattery() {
@@ -438,16 +569,6 @@ class CoplandWallpaperService : WallpaperService() {
                 status == BatteryManager.BATTERY_STATUS_FULL
             val temp = intent.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, 0)
             batTempC = (temp / 10f).roundToInt()
-        }
-
-        private fun rgb(c: IntArray, alpha: Float): Int {
-            val a = (alpha.coerceIn(0f, 1f) * 255f).toInt()
-            return Color.argb(a, c[0], c[1], c[2])
-        }
-
-        private fun hash(x: Float): Float {
-            val s = sin(x * 12.9898f) * 43758.5453f
-            return s - floor(s)
         }
     }
 }
