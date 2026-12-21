@@ -51,6 +51,13 @@ class AudioBridgeService : Service() {
 
         @Volatile
         var onStateChanged: ((BridgeState) -> Unit)? = null
+
+        // Lock-free fast snapshot read by CoplandWallpaperService every frame (~43 fps source rate).
+        @Volatile var liveRunning: Boolean = false
+        @Volatile var liveLevel: Float = 0f
+        @Volatile var liveBass: Float = 0f
+        @Volatile var liveMid: Float = 0f
+        @Volatile var liveHigh: Float = 0f
     }
 
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -205,6 +212,11 @@ class AudioBridgeService : Service() {
             if (read <= 0) continue
 
             val json = analyzer.process(pcm, read)
+            liveRunning = true
+            liveLevel = analyzer.lastLevel
+            liveBass = analyzer.lastBass
+            liveMid = analyzer.lastMid
+            liveHigh = analyzer.lastHigh
             server.sendFrame(json)
 
             val nowMs = System.currentTimeMillis()
@@ -256,6 +268,12 @@ class AudioBridgeService : Service() {
         }
         wsServer = null
         clientCount = 0
+
+        liveRunning = false
+        liveLevel = 0f
+        liveBass = 0f
+        liveMid = 0f
+        liveHigh = 0f
 
         emitState(BridgeState(running = false, clients = 0, status = status))
     }

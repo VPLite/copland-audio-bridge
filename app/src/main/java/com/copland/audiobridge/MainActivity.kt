@@ -2,6 +2,8 @@ package com.copland.audiobridge
 
 import android.Manifest
 import android.app.Activity
+import android.app.WallpaperManager
+import android.content.ComponentName
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Color
@@ -133,6 +135,26 @@ class MainActivity : Activity() {
         }
         root.addView(toggleBtn)
 
+        val wallBtn = Button(this).apply {
+            text = "SET LIVE WALLPAPER"
+            setTextColor(muted)
+            textSize = 12f
+            typeface = Typeface.MONOSPACE
+            gravity = Gravity.CENTER
+            background = GradientDrawable().apply {
+                setColor(panel)
+                setStroke(dp(1), border)
+            }
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                dp(46)
+            ).apply {
+                topMargin = dp(10)
+            }
+            setOnClickListener { openLiveWallpaperPicker() }
+        }
+        root.addView(wallBtn)
+
         val note = TextView(this).apply {
             text = "> Keep the service running while using the widget.\n" +
                 "> DRM-protected apps may block AudioPlaybackCapture.\n" +
@@ -225,5 +247,23 @@ class MainActivity : Activity() {
             action = AudioBridgeService.ACTION_STOP
         }
         startService(intent)
+    }
+
+    private fun openLiveWallpaperPicker() {
+        val direct = Intent(WallpaperManager.ACTION_CHANGE_LIVE_WALLPAPER).apply {
+            putExtra(
+                WallpaperManager.EXTRA_LIVE_WALLPAPER_COMPONENT,
+                ComponentName(this@MainActivity, CoplandWallpaperService::class.java)
+            )
+        }
+        try {
+            startActivity(direct)
+        } catch (_: Exception) {
+            runCatching {
+                startActivity(Intent(WallpaperManager.ACTION_LIVE_WALLPAPER_CHOOSER))
+            }.onFailure {
+                statusView.text = "STATUS: WALLPAPER PICKER UNAVAILABLE"
+            }
+        }
     }
 }

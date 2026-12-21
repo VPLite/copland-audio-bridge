@@ -1,4 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">Copland Audio Bridge</string>
+    <string name="wallpaper_name">Copland OS Live</string>
+    <string name="wallpaper_desc">Audio-reactive Copland OS // Protocol 7 ASCII CRT wallpaper</string>
 </resources>
