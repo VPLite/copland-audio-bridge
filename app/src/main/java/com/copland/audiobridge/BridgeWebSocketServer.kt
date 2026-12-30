@@ -72,7 +72,7 @@ class BridgeWebSocketServer(
         return JSONObject().apply {
             put("type", type)
             put("config", ConfigStore.config.toJson())
-            put("audioRunning", AudioBridgeService.liveRunning)
+            put("audioRunning", AudioBridgeService.currentState.running)
             put("clients", connections.size)
             put("level", AudioBridgeService.liveLevel.toDouble())
             put("bass", AudioBridgeService.liveBass.toDouble())
@@ -92,8 +92,10 @@ class BridgeWebSocketServer(
         ex?.message?.let { onErrorMsg(it) }
     }
 
+    fun hasClients(): Boolean = connections.isNotEmpty()
+
     fun sendFrame(json: String) {
-        if (connections.isNotEmpty()) {
+        if (hasClients()) {
             broadcast(json)
         }
     }

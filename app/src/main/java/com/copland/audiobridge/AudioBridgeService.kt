@@ -6,11 +6,16 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
+import android.content.BroadcastReceiver
+import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.ServiceInfo
 import android.media.AudioAttributes
 import android.media.AudioFormat
+import android.media.AudioManager
 import android.media.AudioPlaybackCaptureConfiguration
+import android.media.AudioPlaybackConfiguration
 import android.media.AudioRecord
 import android.media.projection.MediaProjection
 import android.media.projection.MediaProjectionManager
@@ -18,6 +23,7 @@ import android.os.Build
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.os.PowerManager
 import android.os.Process
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -44,6 +50,13 @@ class AudioBridgeService : Service() {
         private const val NOTIF_ID = 1007
         private const val SAMPLE_RATE = 44100
         private const val FFT_SIZE = 1024
+        private const val PAUSE_DELAY_MS = 1500L // a gap between two songs is no reason to stop
+
+        private val CAPTURED_USAGES = setOf(
+            AudioAttributes.USAGE_MEDIA,
+            AudioAttributes.USAGE_GAME,
+            AudioAttributes.USAGE_UNKNOWN
+        )
 
         @Volatile
         var currentState: BridgeState = BridgeState()
@@ -69,6 +82,24 @@ class AudioBridgeService : Service() {
     private var captureThread: Thread? = null
     private var clientCount = 0
 
+    // Recording keeps the CPU awake (the system holds the "AudioIn" wake lock for it), so it runs only while
+    // the screen is on, something plays and the wallpaper or the widget shows it.
+    private val gate = Object()
+    @Volatile private var captureWanted = false
+    private var playing = false
+    private val pauseCapture = Runnable { setCaptureWanted(false) }
+
+    private val screenReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) = refreshCapture()
+    }
+
+    private val playbackCallback = object : AudioManager.AudioPlaybackCallback() {
+        override fun onPlaybackConfigChanged(configs: List<AudioPlaybackConfiguration>) {
+            playing = isPlaying(configs)
+            refreshCapture()
+        }
+    }
+
     private val projectionCallback = object : MediaProjection.Callback() {
         override fun onStop() {
             mainHandler.post {
@@ -84,6 +115,15 @@ class AudioBridgeService : Service() {
         super.onCreate()
         ConfigStore.init(this)
         createNotificationChannel()
+
+        val audio = getSystemService(AudioManager::class.java)
+        playing = isPlaying(audio.activePlaybackConfigurations)
+        audio.registerAudioPlaybackCallback(playbackCallback, mainHandler)
+        registerReceiver(screenReceiver, IntentFilter().apply {
+            addAction(Intent.ACTION_SCREEN_ON)
+            addAction(Intent.ACTION_SCREEN_OFF)
+        })
+        ConfigStore.onWallVisibleChanged = { mainHandler.post { refreshCapture() } }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -118,8 +158,34 @@ class AudioBridgeService : Service() {
     }
 
     override fun onDestroy() {
+        ConfigStore.onWallVisibleChanged = null
+        runCatching { unregisterReceiver(screenReceiver) }
+        getSystemService(AudioManager::class.java).unregisterAudioPlaybackCallback(playbackCallback)
         stopAll("IDLE")
+        mainHandler.removeCallbacks(pauseCapture)
         super.onDestroy()
+    }
+
+    private fun isPlaying(configs: List<AudioPlaybackConfiguration>): Boolean =
+        configs.any { it.audioAttributes.usage in CAPTURED_USAGES }
+
+    /** Main thread. Starts at once, pauses after a moment; with the screen off it pauses at once. */
+    private fun refreshCapture() {
+        val screenOn = getSystemService(PowerManager::class.java).isInteractive
+        val shown = ConfigStore.wallVisible || clientCount > 0
+        mainHandler.removeCallbacks(pauseCapture)
+        when {
+            screenOn && playing && shown -> setCaptureWanted(true)
+            !screenOn -> setCaptureWanted(false)
+            else -> mainHandler.postDelayed(pauseCapture, PAUSE_DELAY_MS)
+        }
+    }
+
+    private fun setCaptureWanted(wanted: Boolean) {
+        synchronized(gate) {
+            captureWanted = wanted
+            gate.notifyAll()
+        }
     }
 
     private fun startBridge(resultCode: Int, data: Intent) {
@@ -128,6 +194,7 @@ class AudioBridgeService : Service() {
                 port = PORT,
                 onClientCount = { count ->
                     clientCount = count
+                    mainHandler.post { refreshCapture() }
                     updateNotification("ws://127.0.0.1:$PORT · $count client(s)")
                     emitState(
                         currentState.copy(
@@ -181,7 +248,6 @@ class AudioBridgeService : Service() {
             }
 
             audioRecord = record
-            record.startRecording()
             capturing.set(true)
 
             emitState(
@@ -196,6 +262,7 @@ class AudioBridgeService : Service() {
             captureThread = Thread({ runCaptureLoop(record, server) }, "CoplandAudioCapture").apply {
                 start()
             }
+            refreshCapture()
         } catch (e: Exception) {
             stopAll("ERROR: ${e.message ?: e.javaClass.simpleName}")
             stopSelf()
@@ -209,19 +276,34 @@ class AudioBridgeService : Service() {
         var lastUiMs = 0L
 
         while (capturing.get()) {
-            val read = record.read(pcm, 0, pcm.size)
-            if (read <= 0) continue
+            if (!captureWanted) {
+                pauseUntilWanted(record, server, analyzer)
+                continue
+            }
+            if (record.recordingState != AudioRecord.RECORDSTATE_RECORDING) {
+                runCatching { record.startRecording() }
+                if (record.recordingState != AudioRecord.RECORDSTATE_RECORDING) { // refused: try again, but not in a hot loop
+                    synchronized(gate) { if (capturing.get()) gate.wait(1000L) }
+                    continue
+                }
+            }
 
-            val json = analyzer.process(pcm, read)
+            val read = record.read(pcm, 0, pcm.size)
+            if (read <= 0) {
+                if (read < 0) Thread.sleep(50L)
+                continue
+            }
+
+            analyzer.process(pcm, read)
             liveRunning = true
             liveLevel = analyzer.lastLevel
             liveBass = analyzer.lastBass
             liveMid = analyzer.lastMid
             liveHigh = analyzer.lastHigh
-            server.sendFrame(json)
+            if (server.hasClients()) server.sendFrame(analyzer.toJson())
 
             val nowMs = System.currentTimeMillis()
-            if (nowMs - lastUiMs >= 90L) {
+            if (onStateChanged != null && nowMs - lastUiMs >= 90L) {
                 lastUiMs = nowMs
                 emitState(
                     BridgeState(
@@ -238,8 +320,31 @@ class AudioBridgeService : Service() {
         }
     }
 
+    /** Capture thread. Stops the recording (the permission stays) and sleeps until refreshCapture() wants it again. */
+    private fun pauseUntilWanted(record: AudioRecord, server: BridgeWebSocketServer, analyzer: AudioAnalyzer) {
+        runCatching { if (record.recordingState == AudioRecord.RECORDSTATE_RECORDING) record.stop() }
+        analyzer.reset()
+        clearLive()
+        if (server.hasClients()) server.sendFrame(analyzer.toJson()) // the widget falls to zero instead of freezing
+        emitState(BridgeState(running = true, clients = clientCount, status = "ONLINE · PAUSED (NO MUSIC OR SCREEN OFF)"))
+        synchronized(gate) {
+            while (!captureWanted && capturing.get()) gate.wait()
+        }
+    }
+
+    private fun clearLive() {
+        liveRunning = false
+        liveLevel = 0f
+        liveBass = 0f
+        liveMid = 0f
+        liveHigh = 0f
+    }
+
     private fun stopAll(status: String) {
-        capturing.set(false)
+        synchronized(gate) {
+            capturing.set(false)
+            gate.notifyAll()
+        }
 
         captureThread?.let { t ->
             if (t !== Thread.currentThread()) {
@@ -270,11 +375,7 @@ class AudioBridgeService : Service() {
         wsServer = null
         clientCount = 0
 
-        liveRunning = false
-        liveLevel = 0f
-        liveBass = 0f
-        liveMid = 0f
-        liveHigh = 0f
+        clearLive()
 
         emitState(BridgeState(running = false, clients = 0, status = status))
     }

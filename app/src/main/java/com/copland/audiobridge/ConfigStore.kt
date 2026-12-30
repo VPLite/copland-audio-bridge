@@ -140,6 +140,11 @@ object ConfigStore {
 
     // Live wallpaper diagnostics exposed to MainActivity & WS get_status
     @Volatile var wallVisible: Boolean = false
+        set(value) {
+            field = value
+            onWallVisibleChanged?.invoke()
+        }
+    @Volatile var onWallVisibleChanged: (() -> Unit)? = null
     @Volatile var wallWidth: Int = 0
     @Volatile var wallHeight: Int = 0
     @Volatile var wallUsingShader: Boolean = false

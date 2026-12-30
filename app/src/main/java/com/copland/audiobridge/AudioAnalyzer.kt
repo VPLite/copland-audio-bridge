@@ -50,7 +50,7 @@ class AudioAnalyzer(
     private val midEnd = hzToBin(2500.0)
     private val highEnd = hzToBin(12000.0)
 
-    fun process(pcm: ShortArray, count: Int): String {
+    fun process(pcm: ShortArray, count: Int) {
         val usable = min(count, fftSize)
         var sumSq = 0.0
 
@@ -91,11 +91,23 @@ class AudioAnalyzer(
         lastBass = smoothBass.toFloat()
         lastMid = smoothMid.toFloat()
         lastHigh = smoothHigh.toFloat()
-
-        return buildJson()
     }
 
-    private fun buildJson(): String {
+    /** Silence: the next music starts from zero. */
+    fun reset() {
+        smoothLevel = 0.0
+        smoothBass = 0.0
+        smoothMid = 0.0
+        smoothHigh = 0.0
+        lastLevel = 0f
+        lastBass = 0f
+        lastMid = 0f
+        lastHigh = 0f
+        wave.fill(0.0)
+    }
+
+    /** The message for the widget. About 70 numbers are formatted, so call it only when somebody listens. */
+    fun toJson(): String {
         sb.setLength(0)
         sb.append("{\"level\":")
         sb.append(fmt(smoothLevel))
