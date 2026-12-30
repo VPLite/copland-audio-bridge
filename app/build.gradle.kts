@@ -11,8 +11,8 @@ android {
         applicationId = "com.copland.audiobridge"
         minSdk = 29
         targetSdk = 35
-        versionCode = 5
-        versionName = "1.4.0"
+        versionCode = 9
+        versionName = "1.5.3"
     }
 
     buildTypes {

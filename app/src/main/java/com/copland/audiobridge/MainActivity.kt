@@ -12,8 +12,11 @@ import android.graphics.drawable.GradientDrawable
 import android.media.projection.MediaProjectionManager
 import android.os.Build
 import android.os.Bundle
+import android.provider.Settings
+import android.text.InputType
 import android.view.Gravity
 import android.widget.Button
+import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.TextView
 
@@ -166,6 +169,50 @@ class MainActivity : Activity() {
         }
         root.addView(wallBtn)
 
+        val songBtn = Button(this).apply {
+            text = "SONG ACCESS (LYRICS)"
+            setTextColor(muted)
+            textSize = 12f
+            typeface = Typeface.MONOSPACE
+            background = GradientDrawable().apply {
+                setColor(panel)
+                setStroke(dp(1), border)
+            }
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(46)).apply { topMargin = dp(10) }
+            setOnClickListener { runCatching { startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS)) } }
+        }
+        root.addView(songBtn)
+
+        if (LainLink.read(this) != null) { // only where the address of the home server was put in
+            val keyField = EditText(this).apply {
+                hint = "LAIN KEY"
+                inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+                setTextColor(fg)
+                setHintTextColor(muted)
+                textSize = 13f
+                typeface = Typeface.MONOSPACE
+                setSingleLine()
+            }
+            root.addView(keyField)
+            root.addView(Button(this).apply {
+                text = "SAVE KEY"
+                setTextColor(muted)
+                textSize = 12f
+                typeface = Typeface.MONOSPACE
+                background = GradientDrawable().apply {
+                    setColor(panel)
+                    setStroke(dp(1), border)
+                }
+                setOnClickListener {
+                    if (keyField.text.isNotBlank()) {
+                        LainLink.setKey(this@MainActivity, keyField.text.toString())
+                        keyField.setText("")
+                        keyField.hint = "LAIN KEY SAVED"
+                    }
+                }
+            })
+        }
+
         val note = TextView(this).apply {
             text = "> Keep the service running while using the widget.\n" +
                 "> DRM-protected apps may block AudioPlaybackCapture.\n" +
@@ -190,6 +237,7 @@ class MainActivity : Activity() {
         } else {
             "WALL: $vis ${ConfigStore.wallWidth}x${ConfigStore.wallHeight} · $mode"
         }
+        wallStatusView.append("\nSONG: ${if (NowPlaying.allowed) "OK" else "NO ACCESS"} · LAIN: ${LainLink.status}")
         metersView.text = meterText(state.level, state.bass, state.mid, state.high)
         toggleBtn.text = if (state.running) "STOP BRIDGE" else "START BRIDGE"
     }

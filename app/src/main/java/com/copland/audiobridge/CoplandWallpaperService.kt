@@ -1,6 +1,7 @@
 package com.copland.audiobridge
 
 import android.annotation.TargetApi
+import android.app.KeyguardManager
 import android.content.Intent
 import android.content.IntentFilter
 import android.graphics.Bitmap
@@ -20,6 +21,9 @@ import android.os.PowerManager
 import android.os.SystemClock
 import android.service.wallpaper.WallpaperService
 import android.view.SurfaceHolder
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.cos
 import kotlin.math.exp
@@ -44,6 +48,10 @@ class CoplandWallpaperService : WallpaperService() {
     override fun onCreateEngine(): Engine = CoplandEngine()
 
     companion object {
+        /** The names a shader declares, without those in its comments. */
+        internal fun uniforms(code: String): Set<String> =
+            Regex("""\buniform\s+\w+\s+(\w+)""").findAll(code.replace(Regex("""/\*[\s\S]*?\*/|//[^\n]*"""), " ")).map { it.groupValues[1] }.toSet()
+
         // 16 ASCII glyphs (16x24 each, 256x24 total): ' ', '.', ':', '-', '=', '+', '*', '#', '%', '@', '|', '/', '\', '0', '1', '~'
         private const val DEFAULT_AGSL = """
             uniform shader font;
@@ -70,6 +78,9 @@ class CoplandWallpaperService : WallpaperService() {
             uniform float osuSnareAmt;
             uniform float barLenMax;
             uniform float waveAmpExtra;
+            uniform float middle;
+            uniform float axis;
+            uniform float wordsHalf;
             uniform float gridDensity;
             uniform float brightness;
             uniform float rainAmt;
@@ -90,7 +101,7 @@ class CoplandWallpaperService : WallpaperService() {
             half4 main(float2 p) {
               float2 uv = p / size;
               float aspect = size.x / size.y;
-              float2 cFull = (uv - 0.5) * float2(aspect, 1.0);
+              float2 cFull = (uv - float2(0.5, middle)) * float2(aspect, 1.0);
 
               float cw = min(size.x, size.y) / max(20.0, gridDensity);
               float2 cs = float2(cw, cw * 1.5);
@@ -98,7 +109,7 @@ class CoplandWallpaperService : WallpaperService() {
               float2 lu = fract(p / cs);
               float2 cc = (cell + 0.5) * cs;
               float2 cuv = cc / size;
-              float2 c = (cuv - 0.5) * float2(aspect, 1.0);
+              float2 c = (cuv - float2(0.5, middle)) * float2(aspect, 1.0);
 
               float vig = 1.0 - dot(cFull, cFull) * 0.45;
               float3 col = base.rgb * clamp(vig, 0.55, 1.0);
@@ -195,6 +206,9 @@ class CoplandWallpaperService : WallpaperService() {
                 intensity = max(intensity, clamp(reticle * 0.76, 0.0, 0.76));
               }
 
+              // Where the words stand nothing else is drawn, so they stay readable
+              bool words = abs(cuv.y - axis) < 0.0135 && abs(cuv.x - 0.5) < wordsHalf;
+
               // Center axis hairlines
               float cellW = cs.x / size.y;
               float cellH = cs.y / size.y;
@@ -221,7 +235,7 @@ class CoplandWallpaperService : WallpaperService() {
                 float speed = 0.45 + fi * 0.22;
                 float yWave = amp * sin(cuv.x * freq + t * speed + fi * 1.7)
                             + (amp * 0.45) * cos(cuv.x * (freq * 2.3) - t * (speed * 1.4));
-                float d = abs(c.y - yWave);
+                float d = abs(cuv.y - axis - yWave);
                 float w = exp(-d * (68.0 - 16.0 * b * live)) * (0.62 - fi * 0.12) * (live > 0.5 ? (0.45 + 0.72 * max(b, energy * 0.6)) : 0.75);
                 waveMax = max(waveMax, w);
               }
@@ -229,6 +243,7 @@ class CoplandWallpaperService : WallpaperService() {
                 glyphIdx = waveMax > 0.50 ? 9.0 : (waveMax > 0.38 ? 8.0 : (waveMax > 0.26 ? 15.0 : 3.0));
                 intensity = max(intensity, clamp(waveMax * 0.80, 0.0, 0.88));
               }
+              if (words) intensity = 0.0;
 
               // 5. Slow vertical sync-bar / interference sweep
               float sweepY = fract(time * 0.055);
@@ -262,10 +277,14 @@ class CoplandWallpaperService : WallpaperService() {
     @TargetApi(Build.VERSION_CODES.TIRAMISU)
     private class AsciiShaderRenderer(
         private val shader: RuntimeShader,
+        code: String,
         private val atlasW: Float,
         private val atlasH: Float
     ) {
         private val paint = Paint()
+
+        // Setting a uniform the shader does not have kills a debuggable app past any catch: the text of Android's error is broken there.
+        private val known = uniforms(code)
 
         fun draw(
             c: Canvas,
@@ -283,15 +302,20 @@ class CoplandWallpaperService : WallpaperService() {
             ringAlpha: Float,
             batLevel: Float,
             lowBat: Boolean,
-            charge: Boolean
+            charge: Boolean,
+            fg: Int,
+            md: Int,
+            middle: Float,
+            axis: Float,
+            wordsHalf: Float,
+            light: Float,
+            rain: Float
         ) {
             val bg = cfg.bgColor
-            val fg = cfg.fgColor
-            val md = cfg.midColor
-            fun setSafe(name: String, v: Float) = runCatching { shader.setFloatUniform(name, v) }
-            fun setSafe2(name: String, a: Float, b: Float) = runCatching { shader.setFloatUniform(name, a, b) }
-            fun setSafeColor(name: String, col: Int) = runCatching {
-                shader.setFloatUniform(name, Color.red(col) / 255f, Color.green(col) / 255f, Color.blue(col) / 255f, 1f)
+            fun setSafe(name: String, v: Float) { if (name in known) runCatching { shader.setFloatUniform(name, v) } }
+            fun setSafe2(name: String, a: Float, b: Float) { if (name in known) runCatching { shader.setFloatUniform(name, a, b) } }
+            fun setSafeColor(name: String, col: Int) {
+                if (name in known) runCatching { shader.setFloatUniform(name, Color.red(col) / 255f, Color.green(col) / 255f, Color.blue(col) / 255f, 1f) }
             }
 
             setSafe2("size", w, h)
@@ -301,8 +325,8 @@ class CoplandWallpaperService : WallpaperService() {
             setSafeColor("base", bg)
             setSafeColor("fg", fg)
             setSafeColor("mid", md)
-            runCatching { shader.setFloatUniform("warnCol", 224f / 255f, 108f / 255f, 117f / 255f, 1f) }
-            runCatching { shader.setFloatUniform("chgCol", 152f / 255f, 195f / 255f, 121f / 255f, 1f) }
+            setSafeColor("warnCol", Color.rgb(224, 108, 117))
+            setSafeColor("chgCol", Color.rgb(152, 195, 121))
             setSafe("kick", kick)
             setSafe("snare", snare)
             setSafe("hihat", hihat)
@@ -317,9 +341,12 @@ class CoplandWallpaperService : WallpaperService() {
             setSafe("osuSnareAmt", cfg.osuSnareScale)
             setSafe("barLenMax", cfg.barLength)
             setSafe("waveAmpExtra", cfg.waveAmp)
+            setSafe("middle", middle)
+            setSafe("axis", axis)
+            setSafe("wordsHalf", wordsHalf)
             setSafe("gridDensity", cfg.gridDensity)
-            setSafe("brightness", cfg.brightness)
-            setSafe("rainAmt", cfg.rainIntensity)
+            setSafe("brightness", cfg.brightness * light)
+            setSafe("rainAmt", cfg.rainIntensity * rain)
             paint.shader = shader
             c.drawRect(0f, 0f, w, h, paint)
         }
@@ -353,11 +380,14 @@ class CoplandWallpaperService : WallpaperService() {
         private var sBass = 0f
         private var sMid = 0f
         private var sHigh = 0f
-        private var prevKick = 0f
+        private val tempo = Tempo()
+        private val wordsLine = Words()
+        private var lastLookMs = 0L
+        private var locked = false
+        private var lain: LainState? = null
 
         private var ringProg = 0f
         private var ringActive = false
-        private var lastRingTime = -10f
 
         private var lastBatReadMs = 0L
         private var batPct = 100
@@ -417,10 +447,11 @@ class CoplandWallpaperService : WallpaperService() {
                     BitmapFactory.Options().apply { inScaled = false }
                 )?.also { atlasBmp = it } ?: throw IllegalStateException("ascii_atlas missing")
                 val atlasShader = BitmapShader(bmp, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP)
+                check("font" in uniforms(code)) { "no 'uniform shader font' in the shader" }
                 val runtime = RuntimeShader(code)
                 runtime.setInputShader("font", atlasShader)
                 ConfigStore.wallShaderErr = ""
-                AsciiShaderRenderer(runtime, bmp.width.toFloat(), bmp.height.toFloat())
+                AsciiShaderRenderer(runtime, code, bmp.width.toFloat(), bmp.height.toFloat())
             }.getOrElse { ex ->
                 ConfigStore.wallShaderErr = ex.message?.take(120) ?: "shader compile failed"
                 // Fall back to default built-in shader if custom shader failed
@@ -430,7 +461,7 @@ class CoplandWallpaperService : WallpaperService() {
                         val atlasShader = BitmapShader(bmp, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP)
                         val runtime = RuntimeShader(DEFAULT_AGSL)
                         runtime.setInputShader("font", atlasShader)
-                        AsciiShaderRenderer(runtime, bmp.width.toFloat(), bmp.height.toFloat())
+                        AsciiShaderRenderer(runtime, DEFAULT_AGSL, bmp.width.toFloat(), bmp.height.toFloat())
                     }.getOrNull()
                 } else null
             }
@@ -474,16 +505,14 @@ class CoplandWallpaperService : WallpaperService() {
 
             val timeScale = if (powerSaver) 0.15f else 1f
             simTime += dt * timeScale
-            phaseExtra += (0.25f + energy * 2.2f) * dt * timeScale
+            phaseExtra += (0.25f + energy * 2.2f) * (0.5f / tempo.period) * dt * timeScale
 
-            if (live && kick > cfg.ringThreshold && (kick - prevKick) > cfg.ringDelta && (simTime - lastRingTime) > cfg.ringCooldown) {
+            if (tempo.step(dt, sBass) && live) {
                 ringProg = 0f
                 ringActive = true
-                lastRingTime = simTime
             }
-            prevKick = kick
             val ringAlpha = if (ringActive) {
-                ringProg += dt * cfg.ringSpeed
+                ringProg += dt * 0.8f / tempo.period // the ring is out just before the next beat
                 if (ringProg >= 1f) {
                     ringActive = false
                     ringProg = 0f
@@ -495,6 +524,32 @@ class CoplandWallpaperService : WallpaperService() {
 
             val isLow = batPct <= 20 && !batCharging
             val isHot = batTempC >= 42
+
+            if (nowMs - lastLookMs > 1000L || lastLookMs == 0L) {
+                lastLookMs = nowMs
+                locked = getSystemService(KeyguardManager::class.java)?.isKeyguardLocked == true
+                NowPlaying.refresh(this@CoplandWallpaperService)
+                lain = LainLink.state(this@CoplandWallpaperService, SystemClock.elapsedRealtime())
+            }
+            val home = lain
+            val clock = System.currentTimeMillis() / 1000.0
+            val dark = home?.mains == false
+            val minutesTo = if (home != null && home.from > clock) (home.from - clock) / 60 else 9999.0
+            val soon = !dark && minutesTo <= 60
+            val busy = (home?.percent ?: -1) >= 0
+            val ink = if (dark) Color.rgb(217, 164, 91) else if (soon) Color.rgb(220, 201, 166) else if (busy) Color.rgb(185, 211, 230) else cfg.fgColor
+            val dim = if (dark) Color.rgb(122, 98, 64) else cfg.midColor
+            val axis = if (locked) cfg.wordsLock else cfg.wordsHome
+
+            val song = if (NowPlaying.playing) Lyrics.at(Lyrics.of(NowPlaying.title, NowPlaying.artist, NowPlaying.duration), NowPlaying.seconds()) else null
+            val words = song?.first ?: when {
+                NowPlaying.playing && NowPlaying.title.isNotEmpty() -> listOf(Lyrics.cleanArtist(NowPlaying.artist), Lyrics.cleanTitle(NowPlaying.title)).filter { it.isNotEmpty() }.joinToString(" - ")
+                dark -> "НЕМАЄ СВІТЛА"
+                isLow -> "НИЗЬКИЙ ЗАРЯД"
+                !home?.onAir.isNullOrEmpty() -> "${home?.onAir} В ЕФІРІ"
+                !home?.doing.isNullOrEmpty() -> home?.doing.orEmpty()
+                else -> "COPLAND OS"
+            }
 
             val holder = surfaceHolder
             var canvas: Canvas? = null
@@ -523,8 +578,15 @@ class CoplandWallpaperService : WallpaperService() {
                                 ringProg,
                                 ringAlpha,
                                 batPct / 100f,
-                                isLow || isHot,
-                                batCharging
+                                isLow || isHot || !home?.problem.isNullOrEmpty(),
+                                batCharging,
+                                ink,
+                                dim,
+                                cfg.reticle,
+                                axis,
+                                Words.half(words),
+                                if (dark) 0.6f else 1f,
+                                if (dark) 0f else if (isLow) 0.4f else if (busy) 2.2f else 1f
                             )
                         }
                         if (drawRes.isSuccess) {
@@ -539,8 +601,9 @@ class CoplandWallpaperService : WallpaperService() {
                         drawAsciiFallback(canvas, cfg, live, kick, snare, hihat, energy)
                     }
 
-                    if (cfg.showHud) {
-                        drawHud(canvas, cfg, live, energy, isLow || isHot)
+                    wordsLine.draw(canvas, width.toFloat(), height * axis, words, song?.second ?: 1f, kick, ink, simTime)
+                    if (cfg.showHud && locked) { // on home the dock and the tiles would cover it
+                        drawHud(canvas, cfg, live, isLow || isHot, home, soon, dark, clock, ink, dim)
                     }
                 }
             } catch (ex: Exception) {
@@ -606,31 +669,33 @@ class CoplandWallpaperService : WallpaperService() {
             }
         }
 
-        private fun drawHud(c: Canvas, cfg: WallpaperConfig, live: Boolean, energy: Float, warn: Boolean) {
+        private fun drawHud(c: Canvas, cfg: WallpaperConfig, live: Boolean, warn: Boolean, home: LainState?, soon: Boolean, dark: Boolean, clock: Double, ink: Int, dim: Int) {
             val w = width.toFloat()
-            val h = height.toFloat()
-            val minDim = min(w, h)
-            val hudSize = (minDim / 36f).coerceIn(18f, 34f)
+            val hudSize = (min(w, height.toFloat()) / 36f).coerceIn(18f, 34f)
             hudPaint.textSize = hudSize
-            val hudY = h - h * cfg.hudOffset
-            val filledBat = ((batPct / 10f).roundToInt()).coerceIn(0, 10)
-            val batBar = "|".repeat(filledBat) + ".".repeat(10 - filledBat)
-            val pwrState = if (batCharging) "AC CHG" else if (warn) "LOW!" else "ON BAT"
-            val fg = cfg.fgColor
-            val md = cfg.midColor
-            val col = when {
-                warn -> Color.argb(215, 224, 108, 117)
-                batCharging -> Color.argb(205, 152, 195, 121)
-                else -> Color.argb(185, Color.red(fg), Color.green(fg), Color.blue(fg))
+            val red = Color.rgb(224, 108, 117)
+            val green = Color.rgb(152, 195, 121)
+            val amber = Color.rgb(217, 164, 91)
+            fun cells(share: Float, on: Char) = (0 until 10).joinToString("") { if (it < (share * 10).roundToInt()) on.toString() else "." }
+            fun hour(t: Double) = SimpleDateFormat("HH:mm", Locale.ROOT).format(Date((t * 1000).toLong()))
+            val lines = ArrayList<Pair<String, Int>>()
+            val bpm = if (live && tempo.known) "  ${tempo.bpm} BPM" else ""
+            lines += "SIG [${if (live) "LIVE" else if (AudioBridgeService.currentState.running) "IDLE" else "BRIDGE OFF"}]$bpm" to dim
+            lines += "BAT [${cells(batPct / 100f, '|')}] $batPct%  ${batTempC}C  ${if (batCharging) "AC CHG" else if (warn) "LOW!" else "ON BAT"}" to (if (warn) red else if (batCharging) green else ink)
+            if (home != null) {
+                if (home.mains != null) {
+                    lines += (if (dark) "PWR [DOWN]" + (if (home.to > clock) "  BACK ${hour(home.to)}" else "") else "PWR [ONLINE]" + (if (soon) "  OFF ${hour(home.from)}" else "")) to (if (dark || soon) amber else dim)
+                }
+                val doing = if (home.problem.isNotEmpty()) "LAIN ! ${home.problem}" else if (home.onAir.isNotEmpty()) "LAIN // ${home.onAir} ON AIR"
+                else "LAIN // ${home.doing}" + (if (home.percent >= 0) " [${cells(home.percent / 100f, '#')}]" else "")
+                lines += doing.take(44).uppercase() to (if (home.problem.isNotEmpty()) red else ink)
             }
-            hudPaint.color = col
-            c.drawText("BAT [$batBar] ${batPct}%  ${batTempC}C  $pwrState", w * 0.5f, hudY, hudPaint)
-
-            val lvlCells = ((energy.coerceIn(0f, 1f)) * 8f).roundToInt().coerceIn(0, 8)
-            val lvlBar = "#".repeat(lvlCells) + ".".repeat(8 - lvlCells)
-            val audTag = if (live) "LIVE" else "IDLE"
-            hudPaint.color = Color.argb(200, Color.red(md), Color.green(md), Color.blue(md))
-            c.drawText("AUD [$audTag]  LVL [$lvlBar]", w * 0.5f, hudY + hudSize * 1.45f, hudPaint)
+            var y = height - height * cfg.hudOffset - (lines.size - 2) * hudSize * 1.45f
+            for ((text, color) in lines) {
+                hudPaint.color = Color.argb(205, Color.red(color), Color.green(color), Color.blue(color))
+                c.drawText(text, w * 0.5f, y, hudPaint)
+                y += hudSize * 1.45f
+            }
         }
 
         private fun readBattery() {

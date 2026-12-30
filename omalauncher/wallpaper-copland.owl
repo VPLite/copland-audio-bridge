@@ -1,43 +1,25 @@
 wallpaper "copland" {
   // Copland OS // Protocol 7: the ASCII CRT of the Copland Audio Bridge live wallpaper, as a wallpaper of the launcher itself,
   // so that it shows on home too and nothing has to record the phone's sound.
-  // A wallpaper may only know whether music plays, not how loud it is: the beat here is made up, 120 a minute, and runs while music plays.
+  // A wallpaper gets no sound, only whether music plays, so it stays calm. copland-live.owl is the one that moves with the sound.
   // With battery saver on it holds still. The inner ring shows the battery.
-  meta { owl: 32; description: "Copland OS: an ASCII CRT with a reticle that beats while music plays"; version: "1.0.0" }
+  meta { owl: 32; description: "Copland OS: a calm ASCII CRT with a reticle that shows the battery"; version: "1.1.0" }
 
   // 16 glyphs of 16x24, white on black: space, punctuation, slashes, 0, 1 and a tilde
   asset atlas = base64"iVBORw0KGgoAAAANSUhEUgAAAQAAAAAYCAIAAACa4rRzAAAB3ElEQVR4nO2TS24EIRBD+/6XTraRiC27PmpG47cEU7hc8DwhhBBC+DB+APqpzo1TNUMokg8QBnCH5z41vqLU1Ovouzd8gP8+r5pqvtwY+QA6+QADbFhHUSp36RqkR2fRQ9E96CuuKzf/qSS5klc4O3W7uIIN6yiaqbH93T31fGB8hXvQV1xXbv5TSXIlr3B26nZxBRvWUTRK0HqsfaXeO6+MNHz39MY9uKfc7k637i01P27vw9QGoNdEdPT8VN8PqsDXUV9KBcWDe8rt7nTr3lLz4/b+AujR1IbXr1/zU4teGapSn7vSM9zQ1/JEZ5Gm08XLdALaqF/zg+oo3pRdXp+70jPc0NfyRGeRptPFy7gBTQVac8X1fEXf5TU3+t3TI7eds6em08XLoKGiNlw9OltzxfV8Rd/lNTf63dMjt52zp6bTxSIbVtAjcAPlGqTncSt+3IF10tPz15XuWZ6DMouOt5fZsO4+ONfP391Tzwep+OEVuB8XPX9d6Z7lOSiz6HgbxrVykfUS7gNyV/RbzqfgnlL81ybV8a8rOw7HcE1cYbqB+4DcFf2W2oNw/dcm1fGvKzsOx7jCxJWcmdyQ0uwn6d/18XxFkyXyAfI2wnXkA4SvJh8ghBBCeJ5fVnR/ONlavC0AAAAASUVORK5CYII="
 
   source modes = android.modes
   source bat = android.battery
-  source music = android.media
 
   background: #0b0c0e
-  fps: modes.saver ? 0 : (music.playing ? 30 : 15)
+  fps: modes.saver ? 0 : 15
 
-  state live = 0
-  state extra = 0
-  state beat = 0
-
-  every frame {
-    live = live + ((music.playing ? 1 : 0) - live) * min(1, dt * 1.5)
-    beat = beat + dt * 2
-    extra = extra + (0.25 + live * 1.1) * dt
-  }
-
-  // how far into the beat, the off-beat (every second one) and the half beat, 0 to 1
-  let b0 = beat % 1
-  let b1 = ((beat + 1) % 2) / 2
-  let b2 = (beat * 2) % 1
-  let kick = live * pow(1 - b0, 3) * 0.95
-  let snare = live * pow(1 - b1, 6) * 0.7
-  let hihat = live * pow(1 - b2, 4) * (0.3 + 0.35 * hash(floor(beat * 2)))
   let level = bat.level ?? 100
 
   Shader {
     fill: true
     fallback: #0b0c0e
-    uniforms: { font: atlas, base: #0b0c0e, fg: #d8dce0, mid: #6e737b, warnCol: #e06c75, chgCol: #98c379, kick: kick, snare: snare, hihat: hihat, energy: live * 0.3 + 0.28 * snare + 0.14 * hihat, live: live, extra: extra, ringProg: b0, ringAlpha: live * (1 - b0) * (1 - b0), batLevel: level / 100, lowBat: (level <= 20 && !bat.charging) || (bat.temp ?? 0) >= 42 ? 1 : 0, charge: bat.charging ? 1 : 0, osuAmt: 0.14, osuSnareAmt: 0.04, barLenMax: 0.105, waveAmpExtra: 0.055, gridDensity: 54, brightness: 1, rainAmt: 1 }
+    uniforms: { font: atlas, base: #0b0c0e, fg: #d8dce0, mid: #6e737b, warnCol: #e06c75, chgCol: #98c379, kick: 0, snare: 0, hihat: 0, energy: 0, live: 0, extra: 0, ringProg: 0, ringAlpha: 0, batLevel: level / 100, lowBat: (level <= 20 && !bat.charging) || (bat.temp ?? 0) >= 42 ? 1 : 0, charge: bat.charging ? 1 : 0, osuAmt: 0.14, osuSnareAmt: 0.04, barLenMax: 0.105, waveAmpExtra: 0.055, gridDensity: 54, brightness: 1, rainAmt: 1 }
     code: """
       uniform shader font;
       uniform half4 base;

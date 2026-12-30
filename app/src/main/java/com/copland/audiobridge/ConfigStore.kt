@@ -34,7 +34,10 @@ data class WallpaperConfig(
     val fgHex: String = "#d8dce0",
     val midHex: String = "#6e737b",
     val fpsActive: Long = 40L,
-    val fpsIdle: Long = 20L
+    val fpsIdle: Long = 20L,
+    val reticle: Float = 0.5f, // from the top; the rings are whole only near the middle
+    val wordsHome: Float = 0.68f, // the waves with the words in them: on home, in the gap between the tiles
+    val wordsLock: Float = 0.66f
 ) {
     val bgColor: Int get() = parseHex(bgHex, Color.rgb(11, 12, 14))
     val fgColor: Int get() = parseHex(fgHex, Color.rgb(216, 220, 224))
@@ -70,6 +73,9 @@ data class WallpaperConfig(
         put("midHex", midHex)
         put("fpsActive", fpsActive)
         put("fpsIdle", fpsIdle)
+        put("reticle", reticle.toDouble())
+        put("wordsHome", wordsHome.toDouble())
+        put("wordsLock", wordsLock.toDouble())
     }
 
     fun mergedWith(j: JSONObject): WallpaperConfig {
@@ -111,7 +117,10 @@ data class WallpaperConfig(
             fgHex = s("fgHex", fgHex),
             midHex = s("midHex", midHex),
             fpsActive = l("fpsActive", fpsActive, 10L, 60L),
-            fpsIdle = l("fpsIdle", fpsIdle, 5L, 60L)
+            fpsIdle = l("fpsIdle", fpsIdle, 5L, 60L),
+            reticle = f("reticle", reticle, 0.1f, 0.9f),
+            wordsHome = f("wordsHome", wordsHome, 0.1f, 0.9f),
+            wordsLock = f("wordsLock", wordsLock, 0.1f, 0.9f)
         )
     }
 
