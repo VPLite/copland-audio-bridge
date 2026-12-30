@@ -1,0 +1,251 @@
+wallpaper "copland" {
+  // Copland OS // Protocol 7: the ASCII CRT of the Copland Audio Bridge live wallpaper, as a wallpaper of the launcher itself,
+  // so that it shows on home too and nothing has to record the phone's sound.
+  // A wallpaper may only know whether music plays, not how loud it is: the beat here is made up, 120 a minute, and runs while music plays.
+  // With battery saver on it holds still. The inner ring shows the battery.
+  meta { owl: 32; description: "Copland OS: an ASCII CRT with a reticle that beats while music plays"; version: "1.0.0" }
+
+  // 16 glyphs of 16x24, white on black: space, punctuation, slashes, 0, 1 and a tilde
+  asset atlas = base64"iVBORw0KGgoAAAANSUhEUgAAAQAAAAAYCAIAAACa4rRzAAAB3ElEQVR4nO2TS24EIRBD+/6XTraRiC27PmpG47cEU7hc8DwhhBBC+DB+APqpzo1TNUMokg8QBnCH5z41vqLU1Ovouzd8gP8+r5pqvtwY+QA6+QADbFhHUSp36RqkR2fRQ9E96CuuKzf/qSS5klc4O3W7uIIN6yiaqbH93T31fGB8hXvQV1xXbv5TSXIlr3B26nZxBRvWUTRK0HqsfaXeO6+MNHz39MY9uKfc7k637i01P27vw9QGoNdEdPT8VN8PqsDXUV9KBcWDe8rt7nTr3lLz4/b+AujR1IbXr1/zU4teGapSn7vSM9zQ1/JEZ5Gm08XLdALaqF/zg+oo3pRdXp+70jPc0NfyRGeRptPFy7gBTQVac8X1fEXf5TU3+t3TI7eds6em08XLoKGiNlw9OltzxfV8Rd/lNTf63dMjt52zp6bTxSIbVtAjcAPlGqTncSt+3IF10tPz15XuWZ6DMouOt5fZsO4+ONfP391Tzwep+OEVuB8XPX9d6Z7lOSiz6HgbxrVykfUS7gNyV/RbzqfgnlL81ybV8a8rOw7HcE1cYbqB+4DcFf2W2oNw/dcm1fGvKzsOx7jCxJWcmdyQ0uwn6d/18XxFkyXyAfI2wnXkA4SvJh8ghBBCeJ5fVnR/ONlavC0AAAAASUVORK5CYII="
+
+  source modes = android.modes
+  source bat = android.battery
+  source music = android.media
+
+  background: #0b0c0e
+  fps: modes.saver ? 0 : (music.playing ? 30 : 15)
+
+  state live = 0
+  state extra = 0
+  state beat = 0
+
+  every frame {
+    live = live + ((music.playing ? 1 : 0) - live) * min(1, dt * 1.5)
+    beat = beat + dt * 2
+    extra = extra + (0.25 + live * 1.1) * dt
+  }
+
+  // how far into the beat, the off-beat (every second one) and the half beat, 0 to 1
+  let b0 = beat % 1
+  let b1 = ((beat + 1) % 2) / 2
+  let b2 = (beat * 2) % 1
+  let kick = live * pow(1 - b0, 3) * 0.95
+  let snare = live * pow(1 - b1, 6) * 0.7
+  let hihat = live * pow(1 - b2, 4) * (0.3 + 0.35 * hash(floor(beat * 2)))
+  let level = bat.level ?? 100
+
+  Shader {
+    fill: true
+    fallback: #0b0c0e
+    uniforms: { font: atlas, base: #0b0c0e, fg: #d8dce0, mid: #6e737b, warnCol: #e06c75, chgCol: #98c379, kick: kick, snare: snare, hihat: hihat, energy: live * 0.3 + 0.28 * snare + 0.14 * hihat, live: live, extra: extra, ringProg: b0, ringAlpha: live * (1 - b0) * (1 - b0), batLevel: level / 100, lowBat: (level <= 20 && !bat.charging) || (bat.temp ?? 0) >= 42 ? 1 : 0, charge: bat.charging ? 1 : 0, osuAmt: 0.14, osuSnareAmt: 0.04, barLenMax: 0.105, waveAmpExtra: 0.055, gridDensity: 54, brightness: 1, rainAmt: 1 }
+    code: """
+      uniform shader font;
+      uniform half4 base;
+      uniform half4 fg;
+      uniform half4 mid;
+      uniform half4 warnCol;
+      uniform half4 chgCol;
+      uniform float kick;
+      uniform float snare;
+      uniform float hihat;
+      uniform float energy;
+      uniform float live;
+      uniform float extra;
+      uniform float ringProg;
+      uniform float ringAlpha;
+      uniform float batLevel;
+      uniform float lowBat;
+      uniform float charge;
+      uniform float osuAmt;
+      uniform float osuSnareAmt;
+      uniform float barLenMax;
+      uniform float waveAmpExtra;
+      uniform float gridDensity;
+      uniform float brightness;
+      uniform float rainAmt;
+
+      float hash21(float2 p) {
+        p = fract(p * float2(123.34, 456.21));
+        p += dot(p, p + 45.32);
+        return fract(p.x * p.y);
+      }
+
+      float sampleGlyph(float idx, float2 lu) {
+        float2 g = (lu - 0.5) * float2(1.06, 1.04) + 0.5;
+        if (g.x < 0.0 || g.x > 1.0 || g.y < 0.0 || g.y > 1.0) { return 0.0; }
+        float u = (clamp(floor(idx + 0.5), 0.0, 15.0) + g.x) / 16.0;
+        return float(font.eval(float2(u, g.y)).r);
+      }
+
+      half4 main(float2 p) {
+        float2 uv = p / size;
+        float aspect = size.x / size.y;
+        float2 cFull = (uv - 0.5) * float2(aspect, 1.0);
+
+        float cw = min(size.x, size.y) / max(20.0, gridDensity);
+        float2 cs = float2(cw, cw * 1.5);
+        float2 cell = floor(p / cs);
+        float2 lu = fract(p / cs);
+        float2 cc = (cell + 0.5) * cs;
+        float2 cuv = cc / size;
+        float2 c = (cuv - 0.5) * float2(aspect, 1.0);
+
+        float vig = 1.0 - dot(cFull, cFull) * 0.45;
+        float3 col = float3(base.rgb) * clamp(vig, 0.55, 1.0);
+        float scan = 0.5 + 0.5 * sin(p.y * 2.1);
+        col *= 0.94 + 0.06 * scan;
+
+        float glyphIdx = 0.0;
+        float intensity = 0.0;
+        float t = time + extra;
+
+        // 1. Subtle Wired binary/telemetry stream
+        float colSeed = hash21(float2(cell.x, 7.0));
+        if (colSeed > 0.42 && rainAmt > 0.01) {
+          float rows = size.y / cs.y;
+          float head = fract((time + extra * 0.35) * (0.025 + 0.035 * colSeed) + colSeed * 7.0) * (rows + 28.0) - 14.0;
+          float dy = head - cell.y;
+          if (dy >= 0.0 && dy < 16.0) {
+            float trail = exp(-dy * 0.28);
+            float bit = floor(hash21(cell + floor(time * 0.8 + colSeed * 5.0)) * 4.0);
+            glyphIdx = bit < 1.5 ? 1.0 : (bit < 2.5 ? 2.0 : (bit < 3.25 ? 13.0 : 14.0));
+            intensity = (0.14 + 0.16 * energy) * trail * rainAmt;
+          }
+        }
+
+        // 2. Orthographic Navi coordinate grid + '+' crosshairs
+        float2 gridP = c * 9.0;
+        float2 gCell = abs(fract(gridP - 0.5) - 0.5);
+        float onH = step(gCell.y, 0.048);
+        float onV = step(gCell.x, 0.048);
+        if (onH > 0.5 && onV > 0.5) {
+          glyphIdx = 5.0;
+          intensity = max(intensity, 0.26 + 0.08 * energy);
+        } else if (onH > 0.5 && gCell.x < 0.20) {
+          glyphIdx = 3.0;
+          intensity = max(intensity, 0.16);
+        } else if (onV > 0.5 && gCell.y < 0.20) {
+          glyphIdx = 10.0;
+          intensity = max(intensity, 0.16);
+        }
+
+        // 3. Protocol 7 concentric ASCII reticle with REAL osu!-style beat bounce & radial corona
+        float osuScale = 1.0 + osuAmt * kick + osuSnareAmt * snare;
+        float rRaw = length(c);
+        float2 rc = c / osuScale;
+        float r = length(rc);
+        float ang = atan(rc.y, rc.x);
+        float angFrac = fract((ang + 1.5707963) / 6.2831853);
+        float inBatArc = step(angFrac, batLevel);
+
+        float ring1 = exp(-abs(r - 0.21) * 110.0) * mix(0.28, 1.0, inBatArc);
+        float ring2 = exp(-abs(r - 0.28) * 95.0);
+        float seg = step(0.15, sin(ang * 12.0 + t * 0.18));
+        float ring3 = exp(-abs(r - 0.33) * 90.0) * seg;
+        float tickMask = step(0.88, cos(ang * 24.0 - t * 0.12)) * step(0.31, r) * step(r, 0.355);
+
+        // Radial osu!-style ASCII '#' bar corona driven by REAL bass / mid / high
+        float barCount = 32.0;
+        float barPos = angFrac * barCount;
+        float barId = floor(barPos);
+        float barFrac = fract(barPos);
+        float sym = abs((barId / barCount) * 2.0 - 1.0);
+        float bandVal = sym < 0.35
+          ? (kick * 0.95 + snare * 0.22)
+          : (sym < 0.72 ? (snare * 0.95 + kick * 0.22) : (hihat * 0.92 + snare * 0.28));
+        float barMod = 0.68 + 0.32 * sin(t * 2.8 + barId * 1.7 + hash21(float2(barId, 3.0)) * 6.28);
+        float barLen = live * (0.01 + barLenMax * clamp(bandVal * barMod, 0.0, 1.25));
+        float inBarAng = step(abs(barFrac - 0.5), 0.22);
+        float barMask = live * inBarAng * step(0.34, r) * step(r, 0.34 + barLen);
+
+        // Real kick-triggered expanding ASCII shockwave ring
+        float echoR = 0.34 + ringProg * 0.30;
+        float echoRing = ringAlpha * exp(-abs(rRaw - echoR) * 70.0) * 0.78;
+
+        float pulse = 1.0 + 0.35 * charge * (0.65 + 0.35 * sin(time * 2.5))
+                          + 0.25 * lowBat * (0.5 + 0.5 * sin(time * 4.0))
+                          + 0.55 * kick + 0.20 * snare;
+        float reticle = (ring1 * 0.60 + ring2 * 0.38 + ring3 * 0.48 + tickMask * 0.52) * pulse
+                      + barMask * (0.76 + 0.24 * kick)
+                      + echoRing;
+
+        if (reticle > 0.16) {
+          if (tickMask > 0.5) {
+            float aNorm = fract((ang + 3.14159) / 3.14159);
+            glyphIdx = (aNorm < 0.125 || aNorm > 0.875) ? 3.0 : (aNorm < 0.375 ? 11.0 : (aNorm < 0.625 ? 10.0 : 12.0));
+          } else if (reticle > 0.48) {
+            glyphIdx = 7.0;
+          } else if (reticle > 0.32) {
+            glyphIdx = 6.0;
+          } else if (reticle > 0.22) {
+            glyphIdx = 4.0;
+          } else {
+            glyphIdx = 2.0;
+          }
+          intensity = max(intensity, clamp(reticle * 0.76, 0.0, 0.76));
+        }
+
+        // Center axis hairlines
+        float cellW = cs.x / size.y;
+        float cellH = cs.y / size.y;
+        if (abs(rc.x) < cellW * 0.55 && abs(rc.y) < 0.34 && abs(rc.y) > 0.03) {
+          glyphIdx = 10.0;
+          intensity = max(intensity, 0.22 + 0.10 * kick);
+        }
+        if (abs(rc.y) < cellH * 0.55 && abs(rc.x) < 0.34 && abs(rc.x) > 0.03) {
+          glyphIdx = 3.0;
+          intensity = max(intensity, 0.22 + 0.10 * snare);
+        }
+        if (r < 0.016) {
+          glyphIdx = 9.0;
+          intensity = max(intensity, 0.48 + 0.35 * kick);
+        }
+
+        // 4. The Wired signal waveforms (3 harmonic ASCII waves driven by REAL bass/mid/high)
+        float waveMax = 0.0;
+        for (int i = 0; i < 3; i++) {
+          float fi = float(i);
+          float b = i == 0 ? kick : (i == 1 ? snare : hihat);
+          float amp = (0.018 + 0.008 * fi) + live * (waveAmpExtra * b + 0.025 * energy);
+          float freq = 5.5 + fi * 3.1;
+          float speed = 0.45 + fi * 0.22;
+          float yWave = amp * sin(cuv.x * freq + t * speed + fi * 1.7)
+                      + (amp * 0.45) * cos(cuv.x * (freq * 2.3) - t * (speed * 1.4));
+          float d = abs(c.y - yWave);
+          float w = exp(-d * (68.0 - 16.0 * b * live)) * (0.62 - fi * 0.12) * (live > 0.5 ? (0.45 + 0.72 * max(b, energy * 0.6)) : 0.75);
+          waveMax = max(waveMax, w);
+        }
+        if (waveMax > 0.15) {
+          glyphIdx = waveMax > 0.50 ? 9.0 : (waveMax > 0.38 ? 8.0 : (waveMax > 0.26 ? 15.0 : 3.0));
+          intensity = max(intensity, clamp(waveMax * 0.80, 0.0, 0.88));
+        }
+
+        // 5. Slow vertical sync-bar / interference sweep
+        float sweepY = fract(time * 0.055);
+        float sweepDist = abs(cuv.y - sweepY);
+        float sweep = exp(-sweepDist * 45.0) * 0.05;
+        float sweepLine = exp(-sweepDist * 380.0) * 0.08;
+        col = mix(col, float3(fg.rgb), sweep + sweepLine);
+        if (sweepDist < 0.012 && hash21(cell + floor(time * 6.0)) > 0.65) {
+          glyphIdx = hash21(cell * 1.7 + floor(time * 8.0)) > 0.5 ? 11.0 : 12.0;
+          intensity = max(intensity, 0.28);
+        }
+
+        float3 activeFg = float3(fg.rgb);
+        activeFg = mix(activeFg, float3(chgCol.rgb), charge * 0.35);
+        activeFg = mix(activeFg, float3(warnCol.rgb), lowBat * 0.55);
+
+        float g = sampleGlyph(glyphIdx, lu);
+        float scaledInt = clamp(intensity * brightness, 0.0, 0.96);
+        float3 glyphCol = mix(float3(mid.rgb), activeFg, clamp(scaledInt * 1.4, 0.0, 1.0));
+        col = mix(col, glyphCol, g * scaledInt);
+
+        float grain = (hash21(floor(p) + fract(time * 7.3) * 100.0) - 0.5) * 0.025;
+        col += grain;
+
+        float3 outRgb = clamp(col, 0.0, 1.0);
+        return half4(half(outRgb.r), half(outRgb.g), half(outRgb.b), half(1.0));
+      }
+    """
+  }
+}
